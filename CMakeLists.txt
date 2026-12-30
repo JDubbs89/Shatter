@@ -84,11 +84,13 @@ add_library(shatter_mixer STATIC
 target_include_directories(shatter_mixer PUBLIC src)
 
 if(SHATTER_PLATFORM STREQUAL "LINUX")
-    add_library(shatter_control_platform STATIC src/control/platform/linux/service.cpp)
+    add_library(shatter_control_platform STATIC src/control/platform/linux/service.cpp
+        src/control/platform/linux/bluetooth.cpp)
 else()
     add_library(shatter_control_platform STATIC src/control/platform/windows/service.cpp)
     target_link_libraries(shatter_control_platform PRIVATE advapi32)
 endif()
+target_sources(shatter_control_platform PRIVATE src/control/platform/terminal.cpp)
 target_include_directories(shatter_control_platform PUBLIC src)
 
 add_library(shatter_backend STATIC
@@ -120,6 +122,8 @@ target_link_libraries(shatter_backend PUBLIC shatter_mixer PRIVATE Threads::Thre
 
 add_library(shatter_control STATIC
     src/control/cli.cpp
+    src/control/tui.cpp
+    src/control/tui_routes.cpp
     src/control/service.cpp
     src/control/backend_watcher.cpp
     src/control/surfaces/osc.cpp
@@ -139,6 +143,7 @@ endforeach()
 
 install(TARGETS shatter RUNTIME DESTINATION bin)
 if(SHATTER_PLATFORM STREQUAL "LINUX")
+    install(DIRECTORY packaging/wireplumber DESTINATION share/shatter USE_SOURCE_PERMISSIONS)
     install(PROGRAMS packaging/systemd/configure-startup.sh DESTINATION share/shatter)
 endif()
 
@@ -197,6 +202,12 @@ if(BUILD_TESTING)
     target_link_libraries(wasapi_selection_test PRIVATE GTest::gtest_main)
     add_test(NAME wasapi_selection COMMAND wasapi_selection_test)
     if(UNIX)
+        add_test(NAME bluetooth_policy_install COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/tests/unit/bluetooth-policy.sh")
+        find_program(SHATTER_LUA lua)
+        if(SHATTER_LUA)
+            add_test(NAME bluetooth_profile COMMAND "${SHATTER_LUA}" tests/unit/bluetooth-profile.lua
+                WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+        endif()
         add_test(NAME install_startup COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/tests/unit/install-startup.sh")
         add_test(NAME cli_lifecycle
             COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/tests/unit/cli-lifecycle.sh" "$<TARGET_FILE:shatter>")
@@ -204,6 +215,11 @@ if(BUILD_TESTING)
             COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/tests/unit/cli-no-audio.sh" "$<TARGET_FILE:shatter>")
     endif()
     if(SHATTER_PLATFORM STREQUAL "LINUX")
+        add_executable(pipewire_identity_test tests/unit/pipewire-identity.cpp)
+        target_include_directories(pipewire_identity_test PRIVATE src)
+        target_link_libraries(pipewire_identity_test PRIVATE GTest::gtest_main PkgConfig::PIPEWIRE)
+        add_test(NAME pipewire_identity COMMAND pipewire_identity_test)
+
         add_executable(pulseaudio_selection_test tests/unit/pulseaudio-selection.cpp)
         target_include_directories(pulseaudio_selection_test PRIVATE src)
         target_compile_features(pulseaudio_selection_test PRIVATE cxx_std_20)
@@ -213,6 +229,13 @@ if(BUILD_TESTING)
         find_program(PACTL_TEST_EXECUTABLE pactl)
         find_program(PAPLAY_TEST_EXECUTABLE paplay)
         find_program(PYTHON3_TEST_EXECUTABLE python3)
+        if(PYTHON3_TEST_EXECUTABLE)
+            add_executable(tui_fixture tests/unit/tui-fixture.cpp)
+            target_link_libraries(tui_fixture PRIVATE shatter_control)
+            add_test(NAME tui_terminal COMMAND "${PYTHON3_TEST_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/unit/tui.py" "$<TARGET_FILE:tui_fixture>")
+            set_tests_properties(tui_terminal PROPERTIES TIMEOUT 15)
+        endif()
         if(PACTL_TEST_EXECUTABLE AND PAPLAY_TEST_EXECUTABLE AND PYTHON3_TEST_EXECUTABLE)
             add_test(
                 NAME pulseaudio_playback_routing
@@ -238,7 +261,7 @@ if(BUILD_TESTING)
     add_executable(audio_engine_test src/mixer/audio_engine_test.cpp)
     target_link_libraries(audio_engine_test PRIVATE shatter_mixer GTest::gtest_main)
     add_test(NAME audio_engine COMMAND audio_engine_test)
-    add_executable(mixer_engine_test src/mixer/engine_test.cpp)
+    add_executable(mixer_engine_test src/mixer/engine_test.cpp tests/unit/presentation.cpp)
     target_link_libraries(mixer_engine_test PRIVATE shatter_mixer GTest::gtest_main)
     add_test(NAME mixer_engine COMMAND mixer_engine_test)
 

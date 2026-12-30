@@ -112,11 +112,67 @@ sh "$HOME/.local/share/shatter/configure-startup.sh" enable "$HOME/.local/bin/sh
 
 Replace `enable` with `disable` to remove startup before moving or deleting the extracted files. To start the service immediately, first run `shatter stop`, then `systemctl --user start shatter.service`. See the [systemd startup guide](packaging/systemd/README.md) for service commands.
 
+### Bluetooth playback on Linux
+
+The default per-user Linux installer enables Shatter’s playback policy on WirePlumber 0.5. **This disables HFP/HSP microphones and call audio for all classic Bluetooth headsets in your desktop session**, including when Shatter is stopped. Use a separate microphone for calls. LE Audio and wired devices remain available. To leave Bluetooth settings alone during installation, run `SHATTER_BLUETOOTH=skip sh build-install.sh`.
+
+To enable the policy from a checkout without rebuilding, run the following commands. The restart briefly interrupts audio. Reconnect the headset afterward.
+
+```sh
+sh packaging/wireplumber/configure-bluetooth.sh enable
+systemctl --user restart wireplumber
+```
+
+In the Linux TUI, press **5** for **Settings**, choose **Low latency** or **High quality** with the arrow keys and press **Enter** to save. **R** refreshes the current preference. This uses `wpctl` and requires WirePlumber with `bluetooth.profile-preference`. It applies to all Bluetooth playback devices for this user and persists across reconnects. The checkmark shows the preference, not a measured delay. Changing profiles can briefly interrupt playback. If upgrading the original quality-only hook, restart WirePlumber once after installing the update.
+
+Low latency requests PipeWire’s automatic latency profile. If only individual profiles are available, Shatter favors aptX LL, Opus G or FastStream, then LE Audio and other playback codecs. A headset with only one profile may sound the same in both modes. Neither mode enables classic headset microphones.
+
+On connection, WirePlumber checks the device’s advertised playback profiles before restoring a previously saved profile. High quality is the default and prefers automatic quality selection where supported. For individual profiles it favors LDAC at HQ, then aptX HD or LC3plus, and uses PipeWire priority within each tier. Basic SBC remains available for devices that need it. A fixed LDAC HQ bitrate can cause dropouts on a weak link. This policy does not change the desktop default output or Shatter sends.
+
+To restore normal profile selection, run the same commands with `disable` in place of `enable`. Use `SHATTER_BLUETOOTH=skip` for subsequent installs to keep it disabled. Custom install prefixes and staged CMake installs bundle the helper under `share/shatter/wireplumber/` without applying it automatically. The helper uses the user’s XDG config and data directories and leaves locally edited files alone.
+
 ### PulseAudio playback routing prototype
 
 Shatter selects PulseAudio when a PulseAudio-compatible server is reachable and native PipeWire is unavailable. Use `shatter list in` and `shatter list out`, then route active streams with `shatter assign app <application-name-or-binary> <sink-name-or-description>`. `shatter unassign app <application-name-or-binary> <sink>` returns matching active streams to the default sink.
 
 This prototype only routes playback streams. App assignments cover streams created while Shatter is running, but they are not persisted across restarts. Saved shows, capture routing, custom mixer outputs, gain, mute, sends, stream rename, and profiling remain unsupported. The PipeWire backend remains the full-featured Linux implementation.
+
+## Interactive mixer
+
+Run `shatter` in a terminal to open the live mixer. Press **S** to start the engine if it is offline. Closing the interface leaves the engine running. Use `shatter help` for the command list. Running without a command also prints help when input or output is redirected.
+
+| Keys | Action |
+| --- | --- |
+| 1–4 or Tab | Switch between Mixer, Inputs, Outputs and Health |
+| 5 (Linux) | Open Bluetooth playback settings |
+| Up / Down or J / K | Select a channel or scroll |
+| Page Up / Page Down, Home / End | Move through long lists |
+| Left / Right or − / + | Adjust the selected fader by 1 dB |
+| M / 0 | Toggle mute / reset gain to 0 dB |
+| Enter or R | Open the selected channel’s routes |
+| Left / Right or − / + on a checked send | Adjust that send by 1 dB. Press 0 to reset it to 0 dB |
+| Space or Enter in a route list | Toggle the selected send or destination immediately |
+| Esc | Return to the channel list or cancel a prompt |
+| N | Create an output. Tab switches between playback and virtual microphone |
+| E | Rename an app or playback stream |
+| X | Delete a named output after confirming with Y |
+| V | Switch between editable routes and detailed tables on Inputs or Outputs |
+| ? | Show or hide shortcuts |
+| Q | Close the interface |
+
+To route a browser to Bluetooth headphones, press **N**, name a playback output and press **Enter**. The Outputs view selects it. Press **Enter** again to open its routes. Select the headphones and press **Space**, then select the browser under **From app** and press **Space**. To hear the browser only on the headphones, open the browser in Inputs and turn off its send to `speakers`.
+
+To turn down a browser in a recording mix while keeping your headphones at the same volume, select the browser in Mixer, press **Enter**, highlight the recording output and press **Left**. Use **Space** to enable the send first if it is unchecked. You can also adjust the same level from the output’s **From app** row. App, stream and capture sends are post-fader. Each enabled send’s level is saved with the show. Shatter reads older shows with sends at 0 dB and writes version 7 shows, which older builds cannot read.
+
+A checked row is a direct route. A stream marked `via` also plays through its parent app. Enabling both paths to the same output adds the signal twice. Rows marked `[-]` follow the system default or await reconnection. Use **Esc** to leave the checklist. Changes take effect as you make them.
+
+The peak bar in Mixer and wide `shatter meters` tables has a fixed **−18 dBFS** target. The vertical line stays visible in silence. Filled cells use `%` up to the target and `#` above it. Dots show unused range. The marker is a staging reference, and the numeric peak turns red at 0 dBFS in Mixer. Channel meters show the signal before the per-output send level. Check the output meter for the combined result.
+
+The Mixer reads the latest 100 ms peak and RMS windows from the PipeWire engine. Gain is in dB and levels are in dBFS. Narrow windows hide the level bar and RMS column first. The other views refresh twice per second. The PulseAudio and WASAPI prototypes support inspection through Inputs, Outputs and Health.
+
+## Commands and routing
+
+Shatter checks the terminal width each time you run a command. PipeWire listings, meters and faders use compact tables or labeled rows in narrow windows. Redirected output keeps the single-line format for scripts. Set `SHATTER_COLUMNS=80` to choose a width explicitly, for example `SHATTER_COLUMNS=80 watch -n 1 shatter meters`. Use `SHATTER_COLUMNS=0` to disable wrapping.
 
 With the Linux PipeWire backend, the background engine discovers application playback streams and assigns each stream to a per-application channel. Use `shatter list in` to find app names, channel IDs, and stream IDs. Gain and mute accept either the current user-facing name or the corresponding ID. Rename an app channel or stream to set a display alias; this does not change app grouping or audio processing. Names must match exactly; if a name is ambiguous, use the listed Shatter ID. Stream selectors identify currently active streams and can change after a restart. Quote names that contain spaces.
 
@@ -159,7 +215,13 @@ The older dash-prefixed command forms remain accepted as compatibility aliases.
 
 While the engine is running, `shatter status` shows audio availability, the current show, the default show for the next start, and the show saved automatically on stop. Loading a show changes the current show; the autosave target remains the show selected at startup. If startup show loading fails, status reports the error and autosave is disabled.
 
+Changing the system playback device in your desktop quick menu moves the built-in `speakers` output to the effective PipeWire default. Application sends and named output bindings stay in place. The built-in output is reserved for this purpose. To pin a mix to a particular device, create a named output and assign that output to the device.
+
 `shatter list out` shows Shatter outputs and available playback devices. Routing accepts a displayed device name or the stable ID shown in the listing; if names are ambiguous, use the ID. User-created playback outputs remain disconnected until you assign one to a playback device. Create a capture-type output with `shatter make out <name> capture`; it appears to applications as a virtual microphone source, which each application can select in its input settings. Every physical capture source appears as an input channel in `shatter list in`, so `shatter assign capture "USB Microphone" "Virtual Microphone"` routes it directly without selecting it first. `shatter assign output Headphones "Studio Headphones"` routes a playback output to a device. Use `shatter unassign <type> <source> <destination>` to remove a route, and `shatter delete out <output>` to remove an output channel.
+
+On PipeWire, Shatter schedules its mixer endpoints on a shared driver and leaves device clock resampling to PipeWire. Bluetooth playback nodes named `bluez_output.<address>.<profile>` use the address for routing, so a profile change can retain the same assignment. A saved older binding can migrate when its original identity is still available. Bluetooth codec and hardware latency can still cause an audible offset between devices.
+
+Each route can buffer one input block plus one output period before Shatter trims older frames. A full ring that has rejected audio resets on the next output callback. These discarded frames count toward the input overrun total in `shatter health`. This bounds the backlog after a stall without adding a fixed startup delay.
 
 Profiling requires the engine's PipeWire output to be ready. The stop command prints callback timing percentiles, callback budget overruns, process CPU time, dropped and unfilled ring-buffer frames, Shatter input ring occupancy, and PipeWire's reported device delay and queued audio. Unfilled ring frames can include idle or silent streams. Callback timing measures Shatter's processing work; ring occupancy, PipeWire delay, and queued audio are separate parts of the audio path, and this summary is not an end-to-end loopback latency measurement.
 

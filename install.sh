@@ -17,6 +17,10 @@ esac
 install_prefix=${SHATTER_INSTALL_PREFIX:-$default_prefix}
 build_dir=${SHATTER_BUILD_DIR:-"$project_dir/build"}
 startup=${SHATTER_STARTUP:-skip}
+bluetooth=${SHATTER_BLUETOOTH:-auto}
+case "$bluetooth" in auto|enable|disable|skip) ;;
+    *) echo "Unsupported Bluetooth choice '$bluetooth'." >&2; exit 2 ;;
+esac
 case "$startup" in enable|disable|skip) ;;
     *) echo "Unsupported startup choice '$startup'; choose enable, disable, or skip." >&2; exit 2 ;;
 esac
@@ -80,6 +84,11 @@ cmake --install "$build_dir" --config Release
 if [ "$platform_lower" = windows ]; then installed_binary="$install_prefix/bin/shatter.exe"; else installed_binary="$install_prefix/bin/shatter"; fi
 if [ "$startup" != skip ]; then
     sh "$project_dir/packaging/systemd/configure-startup.sh" "$startup" "$installed_binary"
+fi
+# Only configure the current desktop on a normal per-user Linux install.
+if [ "$platform_lower" = linux ] && [ "$bluetooth" != skip ] &&
+   { [ "$bluetooth" != auto ] || { [ "$install_prefix" = "$default_prefix" ] && [ "$(id -u)" -ne 0 ]; }; }; then
+    sh "$project_dir/packaging/wireplumber/configure-bluetooth.sh" "$bluetooth"
 fi
 cat <<EOF
 Installed shatter in $installed_binary

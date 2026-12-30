@@ -19,7 +19,8 @@ constexpr std::string_view kHeaderV2 = "SHATTER-CONFIG 2";
 constexpr std::string_view kHeaderV3 = "SHATTER-CONFIG 3";
 constexpr std::string_view kHeaderV4 = "SHATTER-CONFIG 4";
 constexpr std::string_view kHeaderV5 = "SHATTER-CONFIG 5";
-constexpr std::string_view kHeader = "SHATTER-CONFIG 6";
+constexpr std::string_view kHeaderV6 = "SHATTER-CONFIG 6";
+constexpr std::string_view kHeader = "SHATTER-CONFIG 7";
 constexpr float kMinimumGainDb = -60.0F;
 constexpr float kMaximumGainDb = 12.0F;
 
@@ -147,21 +148,36 @@ bool Store::load(std::string_view name, Show& show, std::string& error) const
         }
         std::string header;
         if (!std::getline(file, header) ||
-            (header != kHeader && header != kHeaderV5 && header != kHeaderV4 && header != kHeaderV3 && header != kHeaderV2 && header != kHeaderV1)) {
+            (header != kHeader && header != kHeaderV6 && header != kHeaderV5 && header != kHeaderV4 && header != kHeaderV3 && header != kHeaderV2 && header != kHeaderV1)) {
             error = "unsupported or invalid configuration format";
             return false;
         }
-        const bool version_two = header == kHeaderV2 || header == kHeaderV3 || header == kHeaderV4 || header == kHeaderV5 || header == kHeader;
-        const bool version_three = header == kHeaderV3 || header == kHeaderV4 || header == kHeaderV5 || header == kHeader;
-        const bool version_four = header == kHeaderV4 || header == kHeaderV5 || header == kHeader;
-        const bool version_five = header == kHeaderV5 || header == kHeader;
-        const bool version_six = header == kHeader;
+        const bool version_two = header != kHeaderV1;
+        const bool version_three = version_two && header != kHeaderV2;
+        const bool version_four = version_three && header != kHeaderV3;
+        const bool version_five = version_four && header != kHeaderV4;
+        const bool version_six = version_five && header != kHeaderV5;
+        const bool version_seven = header == kHeader;
 
         Show loaded;
         std::map<std::string, std::size_t> outputs_by_identity;
         std::string line;
         while (std::getline(file, line)) {
             std::istringstream row(line);
+            const auto read_sends = [&](auto& item, std::size_t count) {
+                for (std::size_t i = 0; i < count; ++i) {
+                    std::string id;
+                    float db = 0;
+                    if (!(row >> std::quoted(id)) || id.empty() ||
+                        (version_seven && (!(row >> db) || !valid_gain(db)))) {
+                        error = "invalid output send in configuration";
+                        return false;
+                    }
+                    if (db != 0) item.send_db[id] = db;
+                    item.output_identities.push_back(std::move(id));
+                }
+                return true;
+            };
             char type = 0;
             if (!(row >> type)) continue;
             int muted = 0;
@@ -177,14 +193,7 @@ bool Store::load(std::string_view name, Show& show, std::string& error) const
                 if (version_two) {
                     if (!(row >> send_count)) { error = "invalid app send list in configuration"; return false; }
                     item.has_output_sends = true;
-                    for (std::size_t i = 0; i < send_count; ++i) {
-                        std::string identity;
-                        if (!(row >> std::quoted(identity)) || identity.empty()) {
-                            error = "invalid app send list in configuration";
-                            return false;
-                        }
-                        item.output_identities.push_back(std::move(identity));
-                    }
+                    if (!read_sends(item, send_count)) return false;
                 }
                 loaded.apps.push_back(std::move(item));
             } else if (type == 'S') {
@@ -200,14 +209,7 @@ bool Store::load(std::string_view name, Show& show, std::string& error) const
                 if (version_two) {
                     if (!(row >> send_count)) { error = "invalid stream send list in configuration"; return false; }
                     item.has_output_sends = true;
-                    for (std::size_t i = 0; i < send_count; ++i) {
-                        std::string identity;
-                        if (!(row >> std::quoted(identity)) || identity.empty()) {
-                            error = "invalid stream send list in configuration";
-                            return false;
-                        }
-                        item.output_identities.push_back(std::move(identity));
-                    }
+                    if (!read_sends(item, send_count)) return false;
                 }
                 loaded.streams.push_back(std::move(item));
             } else if (type == 'O' && version_two) {
@@ -289,14 +291,7 @@ bool Store::load(std::string_view name, Show& show, std::string& error) const
                     return false;
                 }
                 item.muted = muted != 0;
-                for (std::size_t i = 0; i < send_count; ++i) {
-                    std::string identity;
-                    if (!(row >> std::quoted(identity)) || identity.empty()) {
-                        error = "invalid capture output send list in configuration";
-                        return false;
-                    }
-                    item.output_identities.push_back(std::move(identity));
-                }
+                if (!read_sends(item, send_count)) return false;
                 loaded.captures.push_back(std::move(item));
             } else {
                 error = "unknown entry in configuration";
@@ -345,6 +340,18 @@ bool Store::save(std::string_view name, const Show& show, std::string& error) co
                      << ' ' << std::quoted(device.name) << '\n';
             }
         }
+        const auto write_sends = [&](const auto& item) {
+            for (const auto& id : item.output_identities) {
+                const auto it = item.send_db.find(id);
+                const float db = it == item.send_db.end() ? 0 : it->second;
+                if (!valid_gain(db)) {
+                    error = "send gain is outside the supported range";
+                    return false;
+                }
+                file << ' ' << std::quoted(id) << ' ' << db;
+            }
+            return true;
+        };
         for (const auto& app : show.apps) {
             if (!valid_gain(app.gain_db)) {
                 error = "app gain is outside the supported range";
@@ -352,7 +359,7 @@ bool Store::save(std::string_view name, const Show& show, std::string& error) co
             }
             file << "A " << std::quoted(app.identity) << ' ' << std::quoted(app.name) << ' '
                  << app.gain_db << ' ' << (app.muted ? 1 : 0) << ' ' << app.output_identities.size();
-            for (const auto& identity : app.output_identities) file << ' ' << std::quoted(identity);
+            if (!write_sends(app)) return false;
             file << '\n';
         }
         for (const auto& stream : show.streams) {
@@ -363,7 +370,7 @@ bool Store::save(std::string_view name, const Show& show, std::string& error) co
             file << "S " << std::quoted(stream.app_identity) << ' '
                  << std::quoted(stream.original_name) << ' ' << std::quoted(stream.name) << ' '
                  << stream.gain_db << ' ' << (stream.muted ? 1 : 0) << ' ' << stream.output_identities.size();
-            for (const auto& identity : stream.output_identities) file << ' ' << std::quoted(identity);
+            if (!write_sends(stream)) return false;
             file << '\n';
         }
         if (!valid_gain(show.capture_gain_db)) { error = "capture gain is outside the supported range"; return false; }
@@ -381,7 +388,7 @@ bool Store::save(std::string_view name, const Show& show, std::string& error) co
             file << "I " << std::quoted(capture.identity) << ' ' << std::quoted(capture.name) << ' '
                  << capture.gain_db << ' '
                  << (capture.muted ? 1 : 0) << ' ' << capture.output_identities.size();
-            for (const auto& identity : capture.output_identities) file << ' ' << std::quoted(identity);
+            if (!write_sends(capture)) return false;
             file << '\n';
         }
         file.close();

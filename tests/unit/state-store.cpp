@@ -94,7 +94,7 @@ TEST(StateStoreTest, ShowsSaveBackendNeutralDeviceAndCaptureIdentities)
 
     std::ifstream file(directory.path() / "portable.conf");
     const std::string content((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
-    EXPECT_TRUE(content.starts_with("SHATTER-CONFIG 6\n"));
+    EXPECT_TRUE(content.starts_with("SHATTER-CONFIG 7\n"));
     EXPECT_NE(content.find("D \"shatter.output.1\" \"device:serial:headphones-2\" \"Studio Headphones\""), std::string::npos);
     EXPECT_NE(content.find("M \"device:serial:mic-7\""), std::string::npos);
 }
@@ -120,6 +120,28 @@ TEST(StateStoreTest, ShowControlStateRoundTripsForOutputAndCaptureChannels)
     EXPECT_EQ(loaded.capture_gain_db, -18.0F);
     EXPECT_TRUE(loaded.capture_muted);
     EXPECT_EQ(loaded.capture_output_identities, (std::vector<std::string>{"shatter.output.2"}));
+}
+
+TEST(StateStoreTest, SendLevelsRoundTripAndOlderSendsDefaultToUnity)
+{
+    TemporaryDirectory directory;
+    shatter::mixer::state::Store store(directory.path());
+    shatter::mixer::state::Show show, loaded;
+    std::string error;
+    show.apps.push_back({"app", "Music", 0, false, {"a", "b"}, true, {{"b", -18}}});
+    show.streams.push_back({"app", "song", "Song", 0, false, {"a"}, true, {{"a", -3}}});
+    show.captures.push_back({"mic", "Mic", 0, false, {"a"}, {{"a", 4}}});
+    ASSERT_TRUE(store.save("mix", show, error)) << error;
+    ASSERT_TRUE(store.load("mix", loaded, error)) << error;
+    EXPECT_EQ(loaded.apps.at(0).send_db, show.apps[0].send_db);
+    EXPECT_EQ(loaded.streams.at(0).send_db, show.streams[0].send_db);
+    EXPECT_EQ(loaded.captures.at(0).send_db, show.captures[0].send_db);
+    std::ofstream(directory.path() / "v6.conf") << "SHATTER-CONFIG 6\nA app Music 0 0 2 a b\n";
+    ASSERT_TRUE(store.load("v6", loaded, error)) << error;
+    EXPECT_TRUE(loaded.apps.at(0).send_db.empty());
+    EXPECT_EQ(loaded.apps.at(0).output_identities.size(), 2U);
+    show.apps[0].send_db["b"] = 13;
+    EXPECT_FALSE(store.save("invalid", show, error));
 }
 
 TEST(StateStoreTest, VersionThreeShowsMigrateWithNeutralChannelControls)

@@ -252,7 +252,7 @@ std::string request_control(std::string_view command)
     }
     std::string response;
     std::array<char, 4096> buffer{};
-    while (response.size() < 65536) {
+    while (response.size() < 1024 * 1024) {
         DWORD received = 0;
         if (!ReadFile(pipe, buffer.data(), static_cast<DWORD>(buffer.size()), &received, nullptr) || received == 0)
             break;
@@ -351,13 +351,13 @@ bool notify_control(std::string_view command, std::string& error)
     return sent;
 }
 
-unsigned short terminal_width() noexcept
+unsigned short terminal_width(unsigned short fallback) noexcept
 {
     CONSOLE_SCREEN_BUFFER_INFO info{};
     const HANDLE output = GetStdHandle(STD_OUTPUT_HANDLE);
-    if (output == INVALID_HANDLE_VALUE || !GetConsoleScreenBufferInfo(output, &info)) return 100;
+    if (output == INVALID_HANDLE_VALUE || !GetConsoleScreenBufferInfo(output, &info)) return fallback;
     const SHORT width = static_cast<SHORT>(info.srWindow.Right - info.srWindow.Left + 1);
-    return width > 0 ? static_cast<unsigned short>(width) : 100;
+    return width > 0 ? static_cast<unsigned short>(width) : fallback;
 }
 
 } // namespace shatter::control::platform

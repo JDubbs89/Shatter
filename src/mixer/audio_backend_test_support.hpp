@@ -74,7 +74,6 @@ public:
         streams[0].active.store(true);
         streams[0].name = "Playback";
         streams[0].selector_id = "stream-1";
-        for (auto& stream : streams) stream.smoothed_send_gain.fill(1.0F);
         for (std::size_t i = 0; i < outputs.size(); ++i) {
             outputs[i].in_use = true;
             outputs[i].linked.store(true);

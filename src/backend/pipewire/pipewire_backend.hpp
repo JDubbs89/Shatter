@@ -80,6 +80,7 @@ public:
     void observe_output_timing(OutputChannel& output, const OutputBuffer& buffer,
                                RuntimeProfiler::Scope& profile) noexcept;
 
+    mixer::RoutingSnapshot routing_snapshot();
     bool enumerate_endpoints(std::vector<Endpoint>& endpoints, std::string& error) const override;
     static std::string unsupported_operation() { return "PipeWire audio is unavailable"; }
     mixer::ProcessingState processing_state() noexcept;
@@ -168,6 +169,7 @@ private:
         std::string process_binary;
         std::string identity;
         std::string device_identity;
+        std::string legacy_device_identity;
         std::size_t channel_index = max_app_channels;
     };
     struct LinkInfo {
@@ -199,6 +201,11 @@ private:
                                  const void* data, std::size_t size, void* user_data);
     static void on_global(void* data, std::uint32_t id, std::uint32_t permissions,
                           const char* type, std::uint32_t version, const spa_dict* props);
+    static int on_metadata_property(void* data, std::uint32_t subject, const char* key,
+                                    const char* type, const char* value);
+    void follow_default_sink_locked();
+    void check_default_link_locked(const LinkInfo& link);
+    void release_metadata();
     static void on_global_remove(void* data, std::uint32_t id);
 
     void stream_input_process(PlaybackStream& stream);
@@ -211,7 +218,9 @@ private:
     bool make_output_at_locked(std::string name, std::size_t slot, bool capture_source, std::string& error);
     bool delete_output_locked(std::string_view selector, std::string& error);
     bool apply_config_locked(state::Show show, std::string& error);
+    void restore_send_levels(mixer::SendLevels& levels, const state::SendGains& gains) const;
     std::uint32_t output_mask_for_identities(const std::vector<std::string>& identities) const;
+    const NodeInfo* primary_sink_locked(const OutputChannel& output) const;
     void restore_output_routes_locked(OutputChannel& output);
     static bool is_output_destination(const NodeInfo& node);
     static std::string output_destination_name(const NodeInfo& node);
@@ -246,6 +255,11 @@ private:
     pw_core* core_ = nullptr;
     pw_registry* registry_ = nullptr;
     pw_metadata* default_metadata_ = nullptr;
+    spa_hook metadata_listener_{};
+    pw_metadata_events metadata_events_{};
+    std::uint32_t metadata_id_ = PW_ID_ANY;
+    std::string default_sink_name_;
+    std::string speaker_target_;
     spa_hook registry_listener_{};
     pw_registry_events registry_events_{};
     std::thread loop_thread_;

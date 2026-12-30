@@ -139,6 +139,38 @@ bool ChannelControls::set_capture_muted(std::string_view selector, bool muted, s
     return true;
 }
 
+bool ChannelControls::adjust_send_db(std::string_view scope, std::string_view source, std::string_view output,
+                        float delta, bool reset, std::string& error)
+{
+    if (!std::isfinite(delta)) { error = "invalid send level"; return false; }
+    std::lock_guard lock(mutex_);
+    auto* bus = resolve_output_locked(output, error);
+    if (!bus) return false;
+    const auto index = std::find(state_.outputs.begin(), state_.outputs.end(), bus) - state_.outputs.begin();
+    const auto adjust = [&](auto* channel) {
+        if (!channel) return false;
+        if (!(channel->output_mask.load() & (1U << index))) {
+            error = "enable the send first";
+            return false;
+        }
+        auto& level = channel->sends[index].target;
+        const float db = reset ? 0.0F : std::clamp(gain_db(level.load()) + delta,
+                                                   kMinimumGainDb, kMaximumGainDb);
+        level.store(std::pow(10.0F, db / 20.0F));
+        return true;
+    };
+    if (scope == "app") return adjust(resolve_channel_locked(source, error));
+    if (scope == "stream") {
+        auto* stream = resolve_stream_locked(source, error);
+        if (!stream) return false;
+        if (!stream->active.load()) { error = "inactive playback stream"; return false; }
+        return adjust(stream);
+    }
+    if (scope == "capture") return adjust(resolve_capture_channel_locked(source, error));
+    error = "invalid send source";
+    return false;
+}
+
 bool ChannelControls::adjust_fader_db(std::string_view scope, std::string_view selector, float delta_db,
                                      bool minimum, std::string& error)
 {
@@ -244,23 +276,52 @@ bool ChannelControls::set_capture_speaker_send(bool enabled, std::string& error)
     return true;
 }
 
-std::string ChannelControls::list_meters(std::string_view selector) const
+RoutingSnapshot ChannelControls::routing_snapshot_locked() const
+{
+    RoutingSnapshot nodes;
+    const auto input = [&](const char* scope, const auto& channel, const std::string& id,
+                           std::string parent = {}) {
+        RouteNode node{scope, id, channel.name, scope, std::move(parent), {}};
+        const auto mask = channel.output_mask.load(std::memory_order_relaxed);
+        for (std::size_t i = 0; i < state_.outputs.size(); ++i) {
+            const auto& output = *state_.outputs[i];
+            if (output.in_use && (mask & (1U << i))) {
+                node.targets.push_back(output.identity);
+                node.send_db.push_back(gain_db(channel.sends[i].target.load()));
+            }
+        }
+        nodes.push_back(std::move(node));
+    };
+    const auto apps = state_.allocated_channels.load();
+    for (std::size_t i = 0; i < apps; ++i)
+        input("app", state_.apps[i], state_.apps[i].id);
+    for (std::size_t i = 0; i < state_.allocated_streams.load(); ++i) {
+        const auto& stream = *state_.streams[i];
+        if (stream.in_use && stream.active.load() && stream.channel_index < apps)
+            input("stream", stream, stream.selector_id, state_.apps[stream.channel_index].id);
+    }
+    for (const auto& channel : records(state_.captures))
+        if (channel.in_use) input("capture", channel, channel.selector_id);
+    for (const auto& output : records(state_.outputs)) {
+        if (!output.in_use) continue;
+        const char* kind = output.capture_source ? "virtual mic" :
+            output.identity == "shatter.speakers" ? "default" : "playback";
+        nodes.push_back({"output", output.identity, output.name, kind, {}, {}});
+    }
+    return nodes;
+}
+
+std::vector<ChannelSnapshot> ChannelControls::channel_snapshot(std::string_view selector) const
 {
     std::lock_guard lock(mutex_);
-    struct MeterRow { std::string scope, selector, peak, rms; };
-    std::vector<MeterRow> rows;
+    std::vector<ChannelSnapshot> rows;
     const auto matches = [selector](std::initializer_list<std::string_view> names) {
         return selector.empty() || std::find(names.begin(), names.end(), selector) != names.end();
     };
-    const auto append = [&rows](std::string scope, std::string name, meter::Reading reading,
-                                float gain = 1.0F) {
-        const auto format_dbfs = [](float linear) {
-            std::ostringstream value;
-            value << std::fixed << std::setprecision(1) << meter::to_dbfs(linear);
-            return value.str();
-        };
-        rows.push_back({std::move(scope), std::move(name), format_dbfs(reading.peak * gain),
-                        format_dbfs(reading.rms * gain)});
+    const auto append = [&rows](std::string scope, const auto& channel, const std::string& id,
+                                meter::Reading reading) {
+        rows.push_back({std::move(scope), id, channel.name, channel.target_gain.load(),
+                        channel.muted.load(), reading});
     };
 
     const auto channel_count = state_.allocated_channels.load(std::memory_order_relaxed);
@@ -274,7 +335,7 @@ std::string ChannelControls::list_meters(std::string_view selector) const
             if ((output_mask & (1U << index)) != 0) { meter_output = index; break; }
         }
         if (meter_output < max_output_channels) {
-            append("app", channel.id + " (" + channel.name + ")", channel.meters[meter_output].reading());
+            append("app", channel, channel.id, channel.meters[meter_output].reading());
         } else {
             float peak = 0.0F;
             double square_sum = 0.0;
@@ -285,7 +346,7 @@ std::string ChannelControls::list_meters(std::string_view selector) const
                 peak = std::max(peak, reading.peak);
                 square_sum += static_cast<double>(reading.rms) * reading.rms;
             }
-            append("app", channel.id + " (" + channel.name + ")",
+            append("app", channel, channel.id,
                 {peak, static_cast<float>(std::sqrt(square_sum))});
         }
     }
@@ -293,57 +354,87 @@ std::string ChannelControls::list_meters(std::string_view selector) const
         const auto& stream = (*state_.streams[stream_index]);
         if (!stream.active.load(std::memory_order_relaxed) || !stream.in_use ||
             !matches({stream.selector_id, stream.name})) continue;
-        append("stream", stream.selector_id + " (" + stream.name + ")", stream.meter.reading());
+        append("stream", stream, stream.selector_id, stream.meter.reading());
     }
     for (const auto& channel : records(state_.captures)) {
         if (!channel.in_use || !matches({"capture", channel.name, channel.selector_id})) continue;
-        append("capture", channel.name + " (" + channel.selector_id + ")", channel.meter.reading());
+        append("capture", channel, channel.selector_id, channel.meter.reading());
     }
     for (const auto& output : records(state_.outputs)) {
         if (!output.in_use || !matches({output.name, output.identity})) continue;
-        append("output", output.name + " (" + output.identity + ")", output.meter.reading());
+        append("output", output, output.identity, output.meter.reading());
+    }
+
+    return rows;
+}
+
+std::string ChannelControls::list_meters(std::string_view selector, std::size_t width) const
+{
+    std::vector<TableRow> rows;
+    const auto format_dbfs = [](float linear) {
+        std::ostringstream value;
+        value << std::fixed << std::setprecision(1) << meter::to_dbfs(linear);
+        return value.str();
+    };
+    const bool bar = width >= 76;
+    for (const auto& channel : channel_snapshot(selector)) {
+        const auto label = channel.scope == "app" || channel.scope == "stream"
+            ? channel.id + " (" + channel.name + ")" : channel.name + " (" + channel.id + ")";
+        rows.push_back({channel.scope, label, format_dbfs(channel.level.peak), format_dbfs(channel.level.rms)});
+        if (bar) rows.back().push_back(peak_bar(meter::to_dbfs(channel.level.peak), 21));
     }
 
     std::ostringstream result;
-    result << "Live meters (peak and RMS in dBFS; 100 ms windows; app readings use its first assigned output mix; stream, capture, and output readings are post-fader)\n"
-           << "Scope | Channel | Peak dBFS | RMS dBFS\n";
-    for (const auto& row : rows)
-        result << row.scope << " | " << row.selector << " | " << row.peak << " | " << row.rms << '\n';
+    if (width) {
+        result << "Live meters (100 ms)" << (width >= 42 ? "   Target -18 dBFS" : "") << '\n';
+        if (bar)
+            append_table(result, {"Scope", "Channel", "Peak dBFS", "RMS dBFS", "Peak | -18 dBFS"},
+                         rows, {7, kUnboundedColumn, 9, 8, 21}, width, {7, 5, 9, 8, 21});
+        else
+            append_table(result, {"Scope", "Channel", "Peak dBFS", "RMS dBFS"}, rows,
+                         {7, kUnboundedColumn, 9, 8}, width);
+    } else {
+        result << "Live meters (peak and RMS in dBFS; 100 ms windows; app readings use its first assigned output mix; stream, capture, and output readings are post-fader)\n"
+               << "Scope | Channel | Peak dBFS | RMS dBFS\n";
+        for (const auto& row : rows)
+            result << row[0] << " | " << row[1] << " | " << row[2] << " | " << row[3] << '\n';
+    }
     if (rows.empty()) result << (selector.empty() ? "No active channels\n" : "No meter matches '" + std::string(selector) + "'\n");
     return result.str();
 }
 
-std::string ChannelControls::fader_status() const
+std::string ChannelControls::fader_status(std::size_t width) const
 {
     std::lock_guard lock(mutex_);
     std::vector<TableRow> app_rows;
     for (std::size_t i = 0; i < state_.allocated_channels.load(std::memory_order_relaxed); ++i) {
         const auto& channel = state_.apps[i];
-        app_rows.push_back({channel.name, format_fader_position(channel.target_gain.load())});
+        app_rows.push_back({channel.name, format_fader_position(channel.target_gain.load(), width)});
     }
     std::vector<TableRow> stream_rows;
     for (std::size_t i = 0; i < state_.allocated_streams.load(std::memory_order_relaxed); ++i) {
         const auto& stream = (*state_.streams[i]);
         if (!stream.in_use || !stream.active.load(std::memory_order_relaxed)) continue;
-        stream_rows.push_back({stream.name, format_fader_position(stream.target_gain.load())});
+        stream_rows.push_back({stream.name, format_fader_position(stream.target_gain.load(), width)});
     }
     std::vector<TableRow> capture_rows;
     for (const auto& channel : records(state_.captures))
         if (channel.in_use) capture_rows.push_back({channel.name,
-            format_fader_position(channel.target_gain.load())});
+            format_fader_position(channel.target_gain.load(), width)});
     std::vector<TableRow> output_rows;
     for (const auto& output : records(state_.outputs)) {
         if (!output.in_use) continue;
-        output_rows.push_back({output.name, format_fader_position(output.target_gain.load())});
+        output_rows.push_back({output.name, format_fader_position(output.target_gain.load(), width)});
     }
 
     std::ostringstream table;
     table << "Fader status (range: -inf to +12 dB)\n";
-    const auto append_group = [&table](std::string_view title, std::vector<TableRow> rows,
+    const auto append_group = [&table, width](std::string_view title, std::vector<TableRow> rows,
                                        std::string_view empty_message) {
         if (rows.empty()) rows.push_back({std::string(empty_message), ""});
         table << '\n' << title << '\n';
-        append_table(table, {"Channel name", "Fader position"}, rows, {kUnboundedColumn, 70});
+        append_table(table, {"Channel name", "Fader position"}, rows, {kUnboundedColumn, 70}, width,
+                     {12, kUnboundedColumn});
     };
     append_group("Apps", std::move(app_rows), "No app channels");
     append_group("Streams", std::move(stream_rows), "No active playback streams");

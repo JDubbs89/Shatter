@@ -2,6 +2,7 @@
 
 #include <limits>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -108,6 +109,100 @@ TEST(EngineTest, FadersMuteAndRenameOperateOnSharedChannelState)
     EXPECT_TRUE(state->apps[0].muted.load());
     EXPECT_FLOAT_EQ(state->apps[0].target_gain.load(), 0.0F);
     EXPECT_NE(engine.fader_status().find("Player"), std::string::npos);
+}
+
+TEST(EngineTest, FitsFadersAndFilteredMetersWithoutLosingTheLevel)
+{
+    auto native = std::make_unique<MemoryBackend>();
+    native->apps[0].name = std::string(100, 'x');
+    Engine<MemoryBackend> engine(std::move(native));
+    for (const std::size_t width : {36, 40, 60, 72, 80, 100, 120}) {
+        SCOPED_TRACE(width);
+        const auto faders = engine.fader_status(width);
+        const auto meters = engine.list_meters("app-music", width);
+        EXPECT_NE(faders.find("0.0 dB"), std::string::npos);
+        EXPECT_NE(meters.find("app-music"), std::string::npos);
+        EXPECT_EQ(meters.find("Playback"), std::string::npos);
+        std::istringstream lines(faders + meters);
+        std::string line;
+        while (std::getline(lines, line)) {
+            EXPECT_LE(line.size(), width);
+            if (line.find("-O") != std::string::npos) EXPECT_NE(line.find("0.0 dB"), std::string::npos);
+        }
+    }
+    EXPECT_NE(engine.list_meters().find("app | app-music"), std::string::npos);
+}
+
+TEST(EngineTest, LiveSnapshotKeepsStableSelectorsAndReflectsControlChanges)
+{
+    auto native = std::make_unique<MemoryBackend>();
+    auto* state = native.get();
+    Engine<MemoryBackend> engine(std::move(native));
+    std::string error;
+    ASSERT_TRUE(engine.set_app_muted("app-music", true, error));
+    ASSERT_TRUE(engine.adjust_fader_db("output", "output-0", -6.0F, false, error));
+    const auto initial = engine.channel_snapshot();
+    ASSERT_EQ(initial.size(), 4U);
+    EXPECT_EQ(initial[0].id, "app-music");
+    EXPECT_TRUE(initial[0].muted);
+    EXPECT_EQ(initial[1].id, "stream-1");
+    EXPECT_EQ(initial[2].id, "output-0");
+    EXPECT_NEAR(initial[2].gain, 0.501187F, 0.00001F);
+    state->streams[0].active.store(false);
+    const auto current = engine.channel_snapshot();
+    ASSERT_EQ(current.size(), 3U);
+    EXPECT_EQ(current[1].id, initial[2].id);
+}
+
+TEST(EngineTest, MeterGuideFitsTerminalAndKeepsPipedRowsStable)
+{
+    MemoryBackend backend;
+    auto controls = backend.channel_controls();
+    for (const auto width : {76U, 80U, 140U}) {
+        std::istringstream lines(controls.list_meters("", width));
+        EXPECT_NE(lines.str().find("Target -18 dBFS"), std::string::npos);
+        EXPECT_NE(lines.str().find("..............|......"), std::string::npos);
+        std::string line;
+        while (std::getline(lines, line)) EXPECT_LE(line.size(), width);
+    }
+    EXPECT_EQ(controls.list_meters("", 0).find("Target"), std::string::npos);
+}
+
+TEST(EngineTest, SendEditsRequireADirectRouteAndLeaveTheFaderAlone)
+{
+    MemoryBackend backend;
+    auto controls = backend.channel_controls();
+    std::string error;
+    EXPECT_FALSE(controls.adjust_send_db("stream", "stream-1", "output-0", -1, false, error));
+    ASSERT_TRUE(controls.adjust_send_db("app", "app-music", "output-1", -6, false, error));
+    EXPECT_FLOAT_EQ(backend.apps[0].target_gain.load(), 1);
+    auto levels = controls.routing_snapshot_locked()[0].send_db;
+    ASSERT_EQ(levels.size(), 2U);
+    EXPECT_FLOAT_EQ(levels[0], 0);
+    EXPECT_NEAR(levels[1], -6, 0.001);
+    ASSERT_TRUE(controls.adjust_send_db("app", "app-music", "output-1", 0, true, error));
+    EXPECT_FLOAT_EQ(backend.apps[0].sends[1].target.load(), 1);
+}
+
+TEST(EngineTest, RouteSnapshotDistinguishesStreamSendsFromParentAndVirtualOutputs)
+{
+    MemoryBackend backend;
+    backend.outputs[1].capture_source = true;
+    backend.streams[0].output_mask.store(2);
+    backend.captures[0].in_use = true;
+    backend.captures[0].selector_id = "source-mic";
+    std::lock_guard lock(backend.mutex);
+    auto controls = backend.channel_controls();
+    auto nodes = controls.routing_snapshot_locked();
+    ASSERT_EQ(nodes.size(), 5U);
+    EXPECT_EQ(nodes[0].targets, (std::vector<std::string>{"output-0", "output-1"}));
+    EXPECT_EQ(nodes[1].parent, nodes[0].id);
+    EXPECT_EQ(nodes[1].targets, (std::vector<std::string>{"output-1"}));
+    EXPECT_TRUE(nodes[2].targets.empty());
+    EXPECT_EQ(nodes[4].kind, "virtual mic");
+    std::string error;
+    ASSERT_TRUE(controls.assign_input_output_locked("capture", "source-mic", "output-1", true, error));
+    EXPECT_EQ(controls.routing_snapshot_locked()[2].targets, (std::vector<std::string>{"output-1"}));
 }
 
 } // namespace

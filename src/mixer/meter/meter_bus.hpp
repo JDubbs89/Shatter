@@ -22,6 +22,7 @@ public:
     static constexpr std::size_t samples_per_window = 4800 * 2;
 
     void observe(const float* interleaved_samples, std::size_t sample_count) noexcept;
+    void observe_silence(std::size_t sample_count) noexcept;
     void observe_ramped(const float* interleaved_samples, std::size_t frames, std::size_t channels,
                         float start_gain, float gain_increment) noexcept;
     Reading reading() const noexcept;

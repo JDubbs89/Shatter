@@ -75,7 +75,6 @@ void PipeWireBackend::refresh_output_link_locked()
 {
     bool speaker_playback_linked = false;
     for (auto& output : output_channels_) {
-        output.linked.store(false, std::memory_order_relaxed);
         output.sink_count = 0;
     }
     for (const auto& [link_id, link] : links_) {
@@ -84,14 +83,19 @@ void PipeWireBackend::refresh_output_link_locked()
         if (target == nodes_.end() || !is_output_destination(target->second)) continue;
         for (auto& output : output_channels_) {
             if (output.in_use && output.node_id == link.output_node) {
-                if (output.sink_count < output.sink_node_ids.size())
+                // Stereo links share one destination and one routing slot.
+                const auto end = output.sink_node_ids.begin() + output.sink_count;
+                if (end != output.sink_node_ids.end() &&
+                    std::find(output.sink_node_ids.begin(), end, link.input_node) == end)
                     output.sink_node_ids[output.sink_count++] = link.input_node;
-                output.linked.store(true, std::memory_order_release);
                 if (&output == &output_channels_[0] && target->second.media_class == "Audio/Sink")
                     speaker_playback_linked = true;
             }
         }
     }
+    // Publish once. Graph churn must not make a live output miss an input callback.
+    for (auto& output : output_channels_)
+        output.linked.store(output.sink_count != 0, std::memory_order_release);
     output_linked_.store(speaker_playback_linked, std::memory_order_relaxed);
 }
 
@@ -364,12 +368,14 @@ bool PipeWireBackend::apply_config_locked(state::Show show, std::string& error)
             auto& app = app_channels_[index];
             app.target_gain.store(1.0F, std::memory_order_relaxed);
             app.muted.store(false, std::memory_order_relaxed);
+            restore_send_levels(app.sends, {});
             app.output_mask.store(1U, std::memory_order_relaxed);
             for (const auto& saved : loaded_show_.apps) {
                 if (saved.identity != app.identity) continue;
                 app.name = saved.name;
                 app.target_gain.store(std::pow(10.0F, saved.gain_db / 20.0F));
                 app.muted.store(saved.muted);
+                restore_send_levels(app.sends, saved.send_db);
                 if (saved.has_output_sends)
                     app.output_mask.store(output_mask_for_identities(saved.output_identities));
                 break;
@@ -380,6 +386,7 @@ bool PipeWireBackend::apply_config_locked(state::Show show, std::string& error)
             if (!stream.in_use) continue;
             stream.target_gain.store(1.0F, std::memory_order_relaxed);
             stream.muted.store(false, std::memory_order_relaxed);
+            restore_send_levels(stream.sends, {});
             stream.output_mask.store(0, std::memory_order_relaxed);
             const auto& app = app_channels_[stream.channel_index];
             for (const auto& saved : loaded_show_.streams) {
@@ -387,6 +394,7 @@ bool PipeWireBackend::apply_config_locked(state::Show show, std::string& error)
                 stream.name = saved.name;
                 stream.target_gain.store(std::pow(10.0F, saved.gain_db / 20.0F));
                 stream.muted.store(saved.muted);
+                restore_send_levels(stream.sends, saved.send_db);
                 if (saved.has_output_sends)
                     stream.output_mask.store(output_mask_for_identities(saved.output_identities));
                 break;
@@ -414,11 +422,13 @@ bool PipeWireBackend::apply_config_locked(state::Show show, std::string& error)
             const auto saved = std::find_if(loaded_show_.captures.begin(), loaded_show_.captures.end(),
                 [&](const auto& item) { return item.identity == channel.identity; });
             if (saved != loaded_show_.captures.end()) {
+                restore_send_levels(channel.sends, saved->send_db);
                 channel.output_mask.store(output_mask_for_identities(saved->output_identities),
                                           std::memory_order_release);
                 channel.target_gain.store(std::pow(10.0F, saved->gain_db / 20.0F), std::memory_order_relaxed);
                 channel.muted.store(saved->muted, std::memory_order_release);
             } else {
+                restore_send_levels(channel.sends, {});
                 channel.output_mask.store(loaded_show_.has_capture_sends
                     ? output_mask_for_identities(loaded_show_.capture_output_identities) : 0U,
                     std::memory_order_release);
@@ -429,6 +439,21 @@ bool PipeWireBackend::apply_config_locked(state::Show show, std::string& error)
         }
     }
     return true;
+}
+
+const PipeWireBackend::NodeInfo* PipeWireBackend::primary_sink_locked(const OutputChannel& output) const
+{
+    for (std::size_t i = 0; i < output.assigned_sink_count; ++i) {
+        const auto id = output.assigned_sink_node_ids[i];
+        if (id == PW_ID_ANY) continue;
+        if (std::none_of(managed_links_.begin(), managed_links_.end(), [&](const ManagedLink& link) {
+                return link.output_node == output.node_id && link.sink_node == id;
+            })) {
+            const auto sink = nodes_.find(id);
+            if (sink != nodes_.end()) return &sink->second;
+        }
+    }
+    return nullptr;
 }
 
 void PipeWireBackend::restore_output_routes_locked(OutputChannel& output)
@@ -466,7 +491,8 @@ void PipeWireBackend::restore_output_routes_locked(OutputChannel& output)
             const std::string sink_name = output_destination_name(sink);
             const std::string identity = output_destination_identity(sink);
             const bool same_identity = !pending[index].identity.empty() &&
-                (pending[index].identity == sink.device_identity || pending[index].identity == identity);
+                (pending[index].identity == sink.device_identity || pending[index].identity == identity ||
+                 pending[index].identity == sink.legacy_device_identity);
             const bool fallback_name = pending[index].identity.empty() && pending[index].name == sink_name;
             if (!same_identity && !fallback_name) continue;
             if (match != nullptr) { match = nullptr; break; }
@@ -479,11 +505,10 @@ void PipeWireBackend::restore_output_routes_locked(OutputChannel& output)
             matched[index] = true;
             continue;
         }
-        if (output.assigned_sink_count != 0 && !output.linked.load(std::memory_order_acquire))
-            continue;
         std::string route_error;
-        const std::string sink_name = match->name.empty() ? match->description : match->name;
         const std::string sink_selector = output_destination_selector(*match);
+        if (output.assigned_sink_count != 0 && !output.linked.load(std::memory_order_acquire) &&
+            (match->media_class != "Audio/Sink" || primary_sink_locked(output))) continue;
         if (assign_output_sink_locked(output.name, sink_selector, true, route_error)) matched[index] = true;
     }
     for (std::size_t index = 0; index < pending.size() && output.assigned_sink_count < output.assigned_sink_node_ids.size(); ++index) {
@@ -508,23 +533,32 @@ bool PipeWireBackend::delete_output_locked(std::string_view selector, std::strin
     const auto index = static_cast<std::size_t>(output - output_channels_.data());
     const std::uint32_t bit = 1U << index;
     output->input_generation.fetch_add(1, std::memory_order_acq_rel);
-    for (std::size_t i = 0; i < allocated_channels_.load(std::memory_order_relaxed); ++i)
-        app_channels_[i].output_mask.fetch_and(~bit, std::memory_order_release);
-    for (auto& channel : capture_channels_)
+    const auto clear_send = [index, bit](auto& channel) {
         channel.output_mask.fetch_and(~bit, std::memory_order_release);
+        channel.sends[index].target.store(1.0F);
+    };
+    for (std::size_t i = 0; i < allocated_channels_.load(std::memory_order_relaxed); ++i)
+        clear_send(app_channels_[i]);
+    for (auto& channel : capture_channels_) clear_send(channel);
     output->linked.store(false, std::memory_order_release);
     trace_output("delete.before-destroy", output, output->identity);
     lock.unlock();
     destroy_output_stream(*output);
     trace_output("delete.after-destroy", output, output->identity);
+    // The retired output callback can no longer touch its ramp history.
+    for (std::size_t i = 0; i < allocated_channels_.load(); ++i)
+        app_channels_[i].sends[index].previous = -1.0F;
+    for (auto& channel : capture_channels_) channel.sends[index].previous = -1.0F;
     for (auto& stream : playback_streams_) {
-        stream.output_mask.fetch_and(~bit, std::memory_order_release);
+        clear_send(stream);
+        stream.sends[index].previous = -1.0F;
         stream.audio[index].discard_all();
         stream.send_audio[index].discard_all();
     }
     for (auto& [identity, route] : playback_route_state_) {
         (void)identity;
         route.output_mask &= ~bit;
+        route.send_gains[index] = 1.0F;
     }
     for (auto& channel : capture_channels_) channel.audio[index].discard_all();
     lock.lock();
@@ -546,6 +580,10 @@ bool PipeWireBackend::assign_output_sink_locked(std::string_view output_selector
 {
     OutputChannel* output = resolve_output_locked(output_selector, error);
     if (output == nullptr) return false;
+    if (output == &output_channels_[0]) {
+        error = "speakers follows the system default; use a named output for a fixed destination";
+        return false;
+    }
     if (output->capture_source) {
         error = "capture-type output is a virtual microphone source; select it in the application's input settings";
         return false;
@@ -595,7 +633,8 @@ bool PipeWireBackend::assign_output_sink_locked(std::string_view output_selector
         if (!managed) {
             std::uint32_t replacement_id = PW_ID_ANY;
             for (std::size_t i = 0; i < output->assigned_sink_count; ++i) {
-                if (output->assigned_sink_node_ids[i] != sink->node_id) {
+                if (output->assigned_sink_node_ids[i] != PW_ID_ANY &&
+                    output->assigned_sink_node_ids[i] != sink->node_id) {
                     replacement_id = output->assigned_sink_node_ids[i];
                     break;
                 }
@@ -644,7 +683,13 @@ bool PipeWireBackend::assign_output_sink_locked(std::string_view output_selector
         return true;
     }
 
-    if (output->assigned_sink_count == 0 && sink->media_class == "Audio/Sink") {
+    // An already attached secondary can outlive the policy-managed primary.
+    // Restore the primary through WirePlumber even if its node name changed.
+    if (sink->media_class == "Audio/Sink" && !primary_sink_locked(*output)) {
+        if (placeholder_index >= output->assigned_sink_node_ids.size()) {
+            error = "output channel reached its playback sink limit";
+            return false;
+        }
         pw_properties* properties = pw_properties_new(PW_KEY_NODE_AUTOCONNECT, "true", nullptr);
         if (properties == nullptr) { error = "could not allocate output routing properties"; return false; }
         const int property_result = pw_stream_update_properties(output->stream, &properties->dict);
@@ -654,10 +699,10 @@ bool PipeWireBackend::assign_output_sink_locked(std::string_view output_selector
             error = "could not assign output to its first playback sink";
             return false;
         }
-        output->assigned_sink_node_ids[0] = sink->node_id;
-        output->assigned_sink_names[0] = output_destination_name(*sink);
-        output->assigned_sink_identities[0] = identity;
-        output->assigned_sink_count = 1;
+        output->assigned_sink_node_ids[placeholder_index] = sink->node_id;
+        output->assigned_sink_names[placeholder_index] = output_destination_name(*sink);
+        output->assigned_sink_identities[placeholder_index] = identity;
+        if (placeholder_index == output->assigned_sink_count) ++output->assigned_sink_count;
         return true;
     }
     if (placeholder_index == 0 && output->assigned_sink_node_ids[0] == PW_ID_ANY &&

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "mixer/channel_snapshot.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -29,6 +31,8 @@ public:
     virtual bool set_capture_source(std::string_view source_selector, std::string& error) = 0;
     virtual bool set_capture_gain_db(float decibels, std::string& error) = 0;
     virtual bool set_capture_muted(std::string_view capture_selector, bool muted, std::string& error) = 0;
+    virtual bool adjust_send_db(std::string_view scope, std::string_view source, std::string_view output,
+                        float delta, bool reset, std::string& error) = 0;
     virtual bool set_fader_db(std::string_view scope, std::string_view selector, float decibels,
                               bool minimum, std::string& error) = 0;
     virtual bool adjust_fader_db(std::string_view scope, std::string_view selector, float delta_db,
@@ -53,8 +57,10 @@ public:
     virtual bool load_default_config(std::string& name, std::string& error) = 0;
     virtual std::string list_inputs(std::size_t terminal_width = 100) const = 0;
     virtual std::string list_outputs(std::size_t terminal_width = 100) const = 0;
-    virtual std::string list_meters(std::string_view selector = {}) const = 0;
-    virtual std::string fader_status() const = 0;
+    virtual RoutingSnapshot routing_snapshot() const = 0;
+    virtual std::vector<ChannelSnapshot> channel_snapshot() const = 0;
+    virtual std::string list_meters(std::string_view selector = {}, std::size_t width = 0) const = 0;
+    virtual std::string fader_status(std::size_t width = 0) const = 0;
     virtual std::string health_status() const = 0;
     virtual bool profile_start(std::string& error) = 0;
     virtual std::string profile_stop(std::string& error) = 0;

@@ -167,6 +167,18 @@ bool PipeWireBackend::save_config(std::string_view name, std::string& error)
         std::lock_guard lock(nodes_mutex_);
         show = loaded_show_;
         show.outputs.clear();
+        const auto send_gains = [this](const auto& levels) {
+            state::SendGains gains;
+            for (std::size_t i = 0; i < output_channels_.size(); ++i) {
+                if (!output_channels_[i].in_use) continue;
+                float level;
+                if constexpr (requires { levels[i].target; }) level = levels[i].target.load();
+                else level = levels[i];
+                if (level != 1.0F)
+                    gains[output_channels_[i].identity] = std::clamp(gain_db(level), kMinimumGainDb, kMaximumGainDb);
+            }
+            return gains;
+        };
         const auto identities_for_mask = [this](std::uint32_t mask) {
             std::vector<std::string> identities;
             for (std::size_t i = 0; i < output_channels_.size(); ++i) {
@@ -186,6 +198,7 @@ bool PipeWireBackend::save_config(std::string_view name, std::string& error)
             setting.name = app.name;
             setting.gain_db = gain_db(app.target_gain.load());
             setting.muted = app.muted.load();
+            setting.send_db = send_gains(app.sends);
             setting.output_identities = identities_for_mask(app.output_mask.load(std::memory_order_relaxed));
             setting.has_output_sends = true;
             if (found == show.apps.end()) show.apps.push_back(std::move(setting));
@@ -204,6 +217,7 @@ bool PipeWireBackend::save_config(std::string_view name, std::string& error)
             setting.name = stream.name;
             setting.gain_db = gain_db(stream.target_gain.load());
             setting.muted = stream.muted.load();
+            setting.send_db = send_gains(stream.sends);
             setting.output_identities = identities_for_mask(stream.output_mask.load(std::memory_order_relaxed));
             setting.has_output_sends = true;
             if (found == show.streams.end()) show.streams.push_back(std::move(setting));
@@ -233,6 +247,7 @@ bool PipeWireBackend::save_config(std::string_view name, std::string& error)
                 setting.gain_db = gain_db(saved_state.gain);
                 setting.muted = saved_state.muted;
                 setting.output_identities = identities_for_mask(saved_state.output_mask);
+                setting.send_db = send_gains(saved_state.send_gains);
                 setting.has_output_sends = true;
                 show.streams.push_back(std::move(setting));
             } else {
@@ -240,6 +255,7 @@ bool PipeWireBackend::save_config(std::string_view name, std::string& error)
                 found->gain_db = gain_db(saved_state.gain);
                 found->muted = saved_state.muted;
                 found->output_identities = identities_for_mask(saved_state.output_mask);
+                found->send_db = send_gains(saved_state.send_gains);
                 found->has_output_sends = true;
             }
         }
@@ -256,7 +272,7 @@ bool PipeWireBackend::save_config(std::string_view name, std::string& error)
                 has_legacy_capture_state = true;
             }
             show.captures.push_back({channel.identity, channel.name, gain_db(channel.target_gain.load()),
-                channel.muted.load(), identities_for_mask(channel.output_mask.load())});
+                channel.muted.load(), identities_for_mask(channel.output_mask.load()), send_gains(channel.sends)});
         }
         show.has_capture_sends = true;
         for (std::size_t i = 1; i < output_channels_.size(); ++i) {
@@ -316,6 +332,14 @@ bool PipeWireBackend::load_config(std::string_view name, std::string& error)
     return invoke_output_request(request, error);
 }
 
+void PipeWireBackend::restore_send_levels(mixer::SendLevels& levels, const state::SendGains& gains) const
+{
+    for (std::size_t i = 0; i < levels.size(); ++i) {
+        const auto it = gains.find(output_channels_[i].identity);
+        levels[i].target.store(it == gains.end() ? 1.0F : std::pow(10.0F, it->second / 20.0F));
+    }
+}
+
 std::uint32_t PipeWireBackend::output_mask_for_identities(const std::vector<std::string>& identities) const
 {
     std::uint32_t mask = 0;
@@ -339,7 +363,7 @@ bool PipeWireBackend::load_default_config(std::string& name, std::string& error)
     return true;
 }
 
-std::string PipeWireBackend::list_inputs(std::size_t) const
+std::string PipeWireBackend::list_inputs(std::size_t width) const
 {
     std::lock_guard lock(nodes_mutex_);
     std::ostringstream table;
@@ -396,8 +420,11 @@ std::string PipeWireBackend::list_inputs(std::size_t) const
             format_gain(channel->target_gain.load()), channel->muted.load() ? "yes" : "no",
             channel->name + " (" + status + ")", send_names(channel->output_mask.load())});
     }
-    append_table(table, {"Input channel / type", "Application", "Gain", "Mute", "Playback stream or capture device", "Output sends"},
-        input_rows, {kUnboundedColumn, kUnboundedColumn, 8, 5, kUnboundedColumn, kUnboundedColumn});
+    const bool compact = width && width < 115;
+    append_table(table, {compact ? "Channel / type" : "Input channel / type", "Application", "Gain", "Mute",
+                         compact ? "Stream / device" : "Playback stream or capture device", "Output sends"},
+        input_rows, {kUnboundedColumn, kUnboundedColumn, 8, 5, kUnboundedColumn, kUnboundedColumn},
+        width, {23, 12, 8, 4, 12, 10});
 
     const auto unrouted_count = unrouted_playback_streams_.load(std::memory_order_relaxed);
     if (unrouted_count > 0) {
@@ -407,7 +434,7 @@ std::string PipeWireBackend::list_inputs(std::size_t) const
     return table.str();
 }
 
-std::string PipeWireBackend::list_outputs(std::size_t) const
+std::string PipeWireBackend::list_outputs(std::size_t width) const
 {
     std::lock_guard lock(nodes_mutex_);
     std::ostringstream table;
@@ -432,7 +459,7 @@ std::string PipeWireBackend::list_outputs(std::size_t) const
                         (app_input ? " [input] (reconnecting)" : " (reconnecting)");
                 } else {
                     const std::string sink_name = output_destination_name(target->second);
-                    route = output_destination_selector(target->second) + " (" + fit_column(sink_name, 12) + ")";
+                    route = output_destination_selector(target->second) + " (" + (width ? sink_name : fit_column(sink_name, 12)) + ")";
                     if (target->second.media_class == "Stream/Input/Audio") route += " [input]";
                 }
             }
@@ -447,7 +474,7 @@ std::string PipeWireBackend::list_outputs(std::size_t) const
                 if (target == nodes_.end()) continue;
                 const std::string sink_name = output_destination_name(target->second);
                 std::string destination = output_destination_selector(target->second) +
-                    " (" + fit_column(sink_name, 12) + ")";
+                    " (" + (width ? sink_name : fit_column(sink_name, 12)) + ")";
                 if (target->second.media_class == "Stream/Input/Audio") destination += " [input]";
                 output_rows.push_back({output_name, output_identity, output_type,
                     format_gain(output.target_gain.load()), output.muted.load() ? "yes" : "no",
@@ -461,7 +488,8 @@ std::string PipeWireBackend::list_outputs(std::size_t) const
     }
     if (output_rows.empty()) output_rows.push_back({"-", "-", "-", "-", "-", "No output channels"});
     append_table(table, {"Output channel", "Output identity", "Type", "Gain", "Mute", "Assigned destinations"},
-        output_rows, {kUnboundedColumn, kUnboundedColumn, 9, 8, 5, kUnboundedColumn});
+        output_rows, {kUnboundedColumn, kUnboundedColumn, 9, 8, 5, kUnboundedColumn},
+        width, {12, 16, 8, 8, 4, 23});
 
     std::vector<NodeInfo> playback_sinks;
     for (const auto& [id, node] : nodes_) {
@@ -482,7 +510,7 @@ std::string PipeWireBackend::list_outputs(std::size_t) const
         sink_rows.push_back({"-", "No playback devices found"});
     }
     table << "\nAvailable playback devices\n";
-    append_table(table, {"Playback device ID", "Name"}, sink_rows, {kUnboundedColumn, kUnboundedColumn});
+    append_table(table, {"Playback device ID", "Name"}, sink_rows, {kUnboundedColumn, kUnboundedColumn}, width, {kUnboundedColumn, 10});
 
     std::vector<NodeInfo> application_inputs;
     for (const auto& [id, node] : nodes_) {
@@ -503,7 +531,7 @@ std::string PipeWireBackend::list_outputs(std::size_t) const
     if (input_rows.empty()) input_rows.push_back({"-", "No application input captures found"});
     table << "\nAvailable application input captures\n";
     append_table(table, {"Application input ID", "Application / capture"}, input_rows,
-        {kUnboundedColumn, kUnboundedColumn});
+        {kUnboundedColumn, kUnboundedColumn}, width, {kUnboundedColumn, 10});
     return table.str();
 }
 
@@ -635,11 +663,14 @@ void PipeWireBackend::on_output_state_changed(void* data, pw_stream_state, pw_st
     auto& backend = *output.backend;
     output.active.store(stream_is_ready(state), std::memory_order_release);
     if (stream_is_ready(state) && output.stream != nullptr) {
+        std::lock_guard lock(backend.nodes_mutex_);
+        const auto previous = output.node_id;
         output.node_id = pw_stream_get_node_id(output.stream);
         if (&output == &backend.output_channels_[0]) {
             backend.speaker_node_id_.store(output.node_id, std::memory_order_relaxed);
+            if (previous != output.node_id) backend.speaker_target_.clear();
+            backend.follow_default_sink_locked();
         }
-        std::lock_guard lock(backend.nodes_mutex_);
         backend.restore_output_routes_locked(output);
         backend.refresh_output_link_locked();
     }
@@ -705,9 +736,11 @@ bool PipeWireBackend::add_capture_channel(const NodeInfo& source, std::string& e
         }
         channel->source_node_id = source.node_id;
         if (new_channel) {
+            restore_send_levels(channel->sends, {});
             const auto saved = std::find_if(loaded_show_.captures.begin(), loaded_show_.captures.end(),
                 [&](const auto& item) { return item.identity == identity; });
             if (saved != loaded_show_.captures.end()) {
+                restore_send_levels(channel->sends, saved->send_db);
                 channel->output_mask.store(output_mask_for_identities(saved->output_identities));
                 channel->target_gain.store(std::pow(10.0F, saved->gain_db / 20.0F));
                 channel->muted.store(saved->muted);
@@ -727,6 +760,7 @@ bool PipeWireBackend::add_capture_channel(const NodeInfo& source, std::string& e
     pw_properties* properties = pw_properties_new(
         PW_KEY_MEDIA_TYPE, "Audio", PW_KEY_MEDIA_CATEGORY, "Capture",
         PW_KEY_MEDIA_ROLE, "Communication", PW_KEY_MEDIA_CLASS, "Stream/Input/Audio",
+        PW_KEY_NODE_GROUP, "shatter.mixer",
         PW_KEY_NODE_NAME, node_name.c_str(), PW_KEY_APP_NAME, "Shatter",
         PW_KEY_TARGET_OBJECT, source.name.c_str(), nullptr);
     if (properties == nullptr) {
@@ -841,10 +875,12 @@ std::size_t PipeWireBackend::get_or_create_channel_locked(const NodeInfo& node)
         : !node.name.empty() ? node.name
         : !node.description.empty() ? node.description : "Unknown application";
     channel.smoothed_gain.fill(1.0F);
+    restore_send_levels(channel.sends, {});
     for (const auto& saved : loaded_show_.apps) if (saved.identity == channel.identity) {
         channel.name = saved.name;
         channel.target_gain.store(std::pow(10.0F, saved.gain_db / 20.0F));
         channel.muted.store(saved.muted);
+        restore_send_levels(channel.sends, saved.send_db);
         if (saved.has_output_sends)
             channel.output_mask.store(output_mask_for_identities(saved.output_identities));
         break;
@@ -872,7 +908,8 @@ bool PipeWireBackend::sink_binding_matches(const OutputChannel& output, std::siz
     const std::string& identity = output.assigned_sink_identities[index];
     const std::string name = output_destination_name(sink);
     const std::string stable_identity = output_destination_identity(sink);
-    return (!identity.empty() && (identity == sink.device_identity || identity == stable_identity)) ||
+    return (!identity.empty() && (identity == sink.device_identity || identity == stable_identity ||
+                                  identity == sink.legacy_device_identity)) ||
         (identity.empty() && output.assigned_sink_names[index] == name);
 }
 
@@ -917,10 +954,7 @@ void PipeWireBackend::cleanup()
         output.linked.store(false, std::memory_order_release);
         output.in_use = index == 0;
     }
-    if (default_metadata_ != nullptr) {
-        pw_proxy_destroy(reinterpret_cast<pw_proxy*>(default_metadata_));
-        default_metadata_ = nullptr;
-    }
+    release_metadata();
     if (registry_ != nullptr) {
         if (core_ != nullptr) {
             pw_core_destroy(core_, registry_);

@@ -3,9 +3,18 @@
 
 #include <algorithm>
 #include <array>
+#include <optional>
 
 namespace shatter::mixer {
 namespace {
+dsp::GainRamp send_ramp(SendLevel& send, std::size_t frames, float fader = 1.0F) noexcept
+{
+    const float target = fader * send.target.load(std::memory_order_relaxed);
+    const float start = send.previous < 0 ? target : send.previous;
+    send.previous = target;
+    return {start, (send.previous - start) / static_cast<float>(frames)};
+}
+
 constexpr auto kSampleRate = sample_rate;
 constexpr auto kChannels = channels;
 constexpr auto kShutdownFadeFrames = sample_rate / 4;
@@ -105,18 +114,46 @@ void Processor::process_output(std::size_t output_index, float* samples, std::si
     std::uint64_t latest_ring_frames = 0;
     const auto channel_count = state_.allocated_channels.load(std::memory_order_acquire);
     const auto stream_count = state_.allocated_streams.load(std::memory_order_acquire);
+    // Pin each active slot once and group its index by app. Historical app
+    // channels can greatly outnumber the streams currently playing.
+    std::array<std::optional<RealtimeAccessGate::Guard>, max_playback_streams> guards;
+    std::array<std::uint16_t, max_app_channels> first{};
+    std::array<std::uint16_t, max_playback_streams> next{};
+    std::size_t skipped = 0;
+    for (auto i = stream_count; i > 0; --i) {
+        auto& stream = *state_.streams[i - 1];
+        if (!stream.active.load(std::memory_order_acquire)) continue;
+        auto& guard = guards[i - 1].emplace(stream.mixer_gate);
+        if (!guard || !stream.active.load(std::memory_order_acquire) ||
+            stream.channel_index >= channel_count) continue;
+        next[i - 1] = first[stream.channel_index];
+        first[stream.channel_index] = static_cast<std::uint16_t>(i); // 1-based, zero ends the list
+        skipped += stream.audio[output_index].trim_backlog(frames);
+        skipped += stream.send_audio[output_index].trim_backlog(frames);
+    }
+    if (skipped != 0) {
+        profile_scope.record_input_overrun(skipped);
+        state_.xruns.record_input_overrun(skipped);
+    }
     for (std::size_t offset = 0; offset < frames; offset += 1024) {
         const auto block_frames = std::min<std::size_t>(1024, frames - offset);
         const auto output_offset = offset * kChannels;
         for (std::size_t channel_index = 0; channel_index < channel_count; ++channel_index) {
             AppChannel& channel = state_.apps[channel_index];
             const bool assigned = (channel.output_mask.load(std::memory_order_acquire) & output_bit) != 0;
+            const float target = channel.muted.load(std::memory_order_relaxed)
+                ? 0.0F : channel.target_gain.load(std::memory_order_relaxed);
+            float gain = channel.smoothed_gain[output_index];
+            const float increment = block_frames == 0 ? 0.0F
+                : (target - gain) / static_cast<float>(block_frames);
+            if (first[channel_index] == 0) {
+                if (assigned) channel.meters[output_index].observe_silence(block_frames * kChannels);
+                channel.smoothed_gain[output_index] = target;
+                continue;
+            }
             std::fill(channel_mix.begin(), channel_mix.begin() + block_frames * kChannels, 0.0F);
-            for (std::size_t stream_index = 0; stream_index < stream_count; ++stream_index) {
-                PlaybackStream& stream = *state_.streams[stream_index];
-                if (!stream.active.load(std::memory_order_acquire) || stream.channel_index != channel_index) continue;
-                RealtimeAccessGate::Guard stream_guard(stream.mixer_gate);
-                if (!stream_guard || !stream.active.load(std::memory_order_acquire)) continue;
+            for (auto i = first[channel_index]; i != 0; i = next[i - 1]) {
+                PlaybackStream& stream = *state_.streams[i - 1];
                 auto& ring = stream.audio[output_index];
                 const auto occupancy = ring.available_frames();
                 latest_ring_frames = std::max(latest_ring_frames,
@@ -127,25 +164,18 @@ void Processor::process_output(std::size_t output_index, float* samples, std::si
                 profile_scope.record_unfilled_mix_frames(block_frames - consumed);
                 if (assigned) playback_underrun_frames += block_frames - consumed;
             }
-            const float target = channel.muted.load(std::memory_order_relaxed)
-                ? 0.0F : channel.target_gain.load(std::memory_order_relaxed);
-            float gain = channel.smoothed_gain[output_index];
-            const float increment = block_frames == 0 ? 0.0F
-                : (target - gain) / static_cast<float>(block_frames);
             if (assigned) {
                 channel.meters[output_index].observe_ramped(channel_mix.data(), block_frames,
                     kChannels, gain, increment);
-                dsp::accumulate_ramp(samples + output_offset, channel_mix.data(),
-                                     block_frames, kChannels, {gain, increment});
+                dsp::accumulate_with_gain_ramps(samples + output_offset, channel_mix.data(),
+                    block_frames, kChannels, {gain, increment},
+                    send_ramp(channel.sends[output_index], block_frames));
             }
             channel.smoothed_gain[output_index] = target;
 
-            for (std::size_t stream_index = 0; stream_index < stream_count; ++stream_index) {
-                PlaybackStream& stream = *state_.streams[stream_index];
-                if (!stream.active.load(std::memory_order_acquire) || stream.channel_index != channel_index ||
-                    (stream.output_mask.load(std::memory_order_acquire) & output_bit) == 0) continue;
-                RealtimeAccessGate::Guard stream_guard(stream.mixer_gate);
-                if (!stream_guard) continue;
+            for (auto i = first[channel_index]; i != 0; i = next[i - 1]) {
+                PlaybackStream& stream = *state_.streams[i - 1];
+                if ((stream.output_mask.load(std::memory_order_acquire) & output_bit) == 0) continue;
                 auto& ring = stream.send_audio[output_index];
                 profile_scope.record_app_stream_ring_occupancy(ring.available_frames());
                 const auto consumed = ring.read(channel_mix.data(), block_frames);
@@ -153,13 +183,9 @@ void Processor::process_output(std::size_t output_index, float* samples, std::si
                 playback_underrun_frames += block_frames - consumed;
                 const float stream_target = stream.muted.load(std::memory_order_relaxed)
                     ? 0.0F : stream.target_gain.load(std::memory_order_relaxed);
-                const float stream_gain = stream.smoothed_send_gain[output_index];
-                const float stream_increment = block_frames == 0 ? 0.0F
-                    : (stream_target - stream_gain) / static_cast<float>(block_frames);
                 dsp::accumulate_with_gain_ramps(samples + output_offset, channel_mix.data(),
                     block_frames, kChannels, {gain, increment},
-                    {stream_gain, stream_increment});
-                stream.smoothed_send_gain[output_index] = stream_target;
+                    send_ramp(stream.sends[output_index], block_frames, stream_target));
             }
         }
 
@@ -167,14 +193,20 @@ void Processor::process_output(std::size_t output_index, float* samples, std::si
             auto& capture_channel = *capture;
             RealtimeAccessGate::Guard capture_guard(capture_channel.mixer_gate);
             if (!capture_guard || !capture_channel.in_use) continue;
-            std::fill(channel_mix.begin(), channel_mix.begin() + block_frames * kChannels, 0.0F);
             auto& ring = capture_channel.audio[output_index];
+            if (offset == 0) {
+                const auto dropped = ring.trim_backlog(frames);
+                if (dropped != 0) {
+                    profile_scope.record_input_overrun(dropped);
+                    state_.xruns.record_input_overrun(dropped);
+                }
+            }
             const auto consumed = ring.read(channel_mix.data(), block_frames);
             profile_scope.record_ring_occupancy(ring.available_frames());
             profile_scope.record_unfilled_mix_frames(block_frames - consumed);
             if ((capture_channel.output_mask.load(std::memory_order_acquire) & output_bit) != 0)
                 dsp::accumulate_ramp(samples + output_offset, channel_mix.data(),
-                                     block_frames, kChannels, {1.0F, 0.0F});
+                                     block_frames, kChannels, send_ramp(capture_channel.sends[output_index], block_frames));
         }
     }
 

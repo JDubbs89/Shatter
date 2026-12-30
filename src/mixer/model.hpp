@@ -24,6 +24,13 @@ inline constexpr std::uint32_t channels = 2;
 // addresses for their entire processing lifetime. Control changes use atomics or
 // close/wait/reopen the appropriate gates before resetting or reusing a record.
 
+// One target per output. Only that output's callback owns its ramp history.
+struct SendLevel {
+    std::atomic<float> target{1.0F};
+    float previous = -1.0F; // Start at the restored level on first use.
+};
+using SendLevels = std::array<SendLevel, max_output_channels>;
+
 struct AppChannel {
     bool allocated = false;
     std::string identity;
@@ -31,6 +38,7 @@ struct AppChannel {
     std::string name;
     std::atomic<float> target_gain{1.0F};
     std::atomic<bool> muted{false};
+    SendLevels sends;
     std::atomic<std::uint32_t> output_mask{1};
     std::array<float, max_output_channels> smoothed_gain{};
     std::array<meter::PeakRmsMeter, max_output_channels> meters;
@@ -48,9 +56,9 @@ struct PlaybackStream {
     std::string application;
     std::atomic<float> target_gain{1.0F};
     std::atomic<bool> muted{false};
+    SendLevels sends;
     std::atomic<std::uint32_t> output_mask{0};
     float smoothed_gain = 1.0F;
-    std::array<float, max_output_channels> smoothed_send_gain{};
     std::array<AudioRingBuffer, max_output_channels> audio;
     std::array<AudioRingBuffer, max_output_channels> send_audio;
     meter::PeakRmsMeter meter;
@@ -61,6 +69,7 @@ struct PlaybackRouteState {
     float gain = 1.0F;
     bool muted = false;
     std::uint32_t output_mask = 0;
+    std::array<float, max_output_channels> send_gains{};
 };
 
 struct CaptureChannel {
@@ -73,6 +82,7 @@ struct CaptureChannel {
     RealtimeAccessGate mixer_gate;
     std::atomic<float> target_gain{1.0F};
     std::atomic<bool> muted{false};
+    SendLevels sends;
     std::atomic<std::uint32_t> output_mask{0};
     float smoothed_gain = 1.0F;
     std::array<AudioRingBuffer, max_output_channels> audio;

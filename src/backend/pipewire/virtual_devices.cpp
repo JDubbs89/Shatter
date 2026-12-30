@@ -72,8 +72,9 @@ void PipeWireBackend::handle_playback_node(std::uint32_t node_id, NodeInfo node)
         stream->target_gain.store(1.0F, std::memory_order_relaxed);
         stream->muted.store(false, std::memory_order_relaxed);
         stream->output_mask.store(0, std::memory_order_relaxed);
+        restore_send_levels(stream->sends, {});
         stream->smoothed_gain = 1.0F;
-        stream->smoothed_send_gain.fill(1.0F);
+        for (auto& send : stream->sends) send.previous = -1.0F;
         stream->node_id = node_id;
         stream->channel_index = node.channel_index;
         stream->name = node.name.empty() ? node.description : node.name;
@@ -85,6 +86,7 @@ void PipeWireBackend::handle_playback_node(std::uint32_t node_id, NodeInfo node)
                 stream->name = saved.name;
                 stream->target_gain.store(std::pow(10.0F, saved.gain_db / 20.0F));
                 stream->muted.store(saved.muted);
+                restore_send_levels(stream->sends, saved.send_db);
                 if (saved.has_output_sends)
                     stream->output_mask.store(output_mask_for_identities(saved.output_identities));
                 break;
@@ -95,6 +97,8 @@ void PipeWireBackend::handle_playback_node(std::uint32_t node_id, NodeInfo node)
             stream->name = saved->second.name;
             stream->target_gain.store(saved->second.gain, std::memory_order_relaxed);
             stream->muted.store(saved->second.muted, std::memory_order_relaxed);
+            for (std::size_t i = 0; i < stream->sends.size(); ++i)
+                stream->sends[i].target.store(saved->second.send_gains[i]);
             stream->output_mask.store(saved->second.output_mask, std::memory_order_relaxed);
         }
         stream->sink_name = "shatter.stream." + std::to_string(node_id);
@@ -117,6 +121,10 @@ void PipeWireBackend::create_stream_sink(PlaybackStream& stream)
                          PW_KEY_MEDIA_CLASS, "Audio/Sink",
                          PW_KEY_NODE_NAME, stream.sink_name.c_str(),
                          PW_KEY_NODE_DESCRIPTION, description.c_str(),
+                         // Schedule ingress and output on one driver. PipeWire adapts
+                         // each device clock to that driver, including Bluetooth.
+                         PW_KEY_NODE_GROUP, "shatter.mixer",
+                         PW_KEY_PRIORITY_SESSION, "0",
                          PW_KEY_NODE_VIRTUAL, "true",
                          PW_KEY_APP_NAME, "Shatter",
                          PW_KEY_AUDIO_CHANNELS, "2",
@@ -153,8 +161,10 @@ bool PipeWireBackend::create_output_stream(OutputChannel& output, bool autoconne
     pw_properties* properties = pw_properties_new(
         PW_KEY_MEDIA_TYPE, "Audio", PW_KEY_MEDIA_CATEGORY, media_category,
         PW_KEY_MEDIA_ROLE, media_role, PW_KEY_MEDIA_CLASS, media_class,
+        PW_KEY_NODE_GROUP, "shatter.mixer",
         PW_KEY_NODE_NAME, output.identity.c_str(), PW_KEY_NODE_DESCRIPTION, description.c_str(),
-        PW_KEY_NODE_AUTOCONNECT, output.capture_source ? "false" : "true", "node.dont-fallback", "true",
+        PW_KEY_NODE_AUTOCONNECT, output.capture_source ? "false" : "true", "node.dont-fallback", autoconnect ? "false" : "true",
+        "state.restore-target", "false",
         PW_KEY_NODE_VIRTUAL, "true", PW_KEY_APP_NAME, "Shatter", nullptr);
     if (properties == nullptr) { error = "could not allocate PipeWire output properties"; return false; }
     output.stream = pw_stream_new(core_, description.c_str(), properties);

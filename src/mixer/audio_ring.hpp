@@ -41,7 +41,9 @@ public:
             samples_[slot] = input[frame * 2] * gain;
             samples_[slot + 1] = input[frame * 2 + 1] * gain;
         }
+        if (frames != 0) input_frames_.store(std::min(frames, capacity_frames), std::memory_order_relaxed);
         write_frame_.store(write_frame + written, std::memory_order_release);
+        if (written < frames) overflowed_.store(true, std::memory_order_release);
         return written;
     }
 
@@ -60,7 +62,9 @@ public:
             samples_[slot + 1] = input[frame * 2 + 1] * gain;
             gain += gain_increment;
         }
+        if (frames != 0) input_frames_.store(std::min(frames, capacity_frames), std::memory_order_relaxed);
         write_frame_.store(write_frame + written, std::memory_order_release);
+        if (written < frames) overflowed_.store(true, std::memory_order_release);
         return written;
     }
 
@@ -81,8 +85,25 @@ public:
         return consumed;
     }
 
+    // Consumer only, once per native callback (before any DSP subdivisions).
+    // Allow a full producer burst plus one output period for scheduling jitter.
+    // After overflow the newest audio is missing, so restart at the live edge.
+    std::size_t trim_backlog(std::size_t output_frames) noexcept
+    {
+        const bool overflow = overflowed_.load(std::memory_order_acquire) &&
+            overflowed_.exchange(false, std::memory_order_acquire);
+        const auto queued = available_frames();
+        const auto limit = overflow ? 0 : input_frames_.load(std::memory_order_relaxed) +
+            std::min(output_frames, capacity_frames);
+        if (queued <= limit) return 0;
+        const auto skipped = queued - limit;
+        read_frame_.store(read_frame_.load(std::memory_order_relaxed) + skipped, std::memory_order_release);
+        return skipped;
+    }
+
     void discard_all() noexcept
     {
+        overflowed_.store(false, std::memory_order_relaxed);
         const auto write_frame = write_frame_.load(std::memory_order_acquire);
         read_frame_.store(write_frame, std::memory_order_release);
     }
@@ -114,6 +135,8 @@ public:
 private:
     std::unique_ptr<float[]> samples_;
     alignas(64) std::atomic<std::uint64_t> write_frame_{0};
+    std::atomic<std::size_t> input_frames_{0};
+    std::atomic<bool> overflowed_{false};
     alignas(64) std::atomic<std::uint64_t> read_frame_{0};
 };
 

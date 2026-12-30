@@ -42,3 +42,15 @@ TEST(MeterTest, PeakAndRmsMeterIgnoresNonFiniteSamples)
     EXPECT_EQ(reading.peak, 0.0F);
     EXPECT_EQ(reading.rms, 0.0F);
 }
+
+TEST(MeterTest, SkippingSilentChannelsPreservesPartialWindow)
+{
+    shatter::mixer::meter::PeakRmsMeter meter;
+    const float sample = 1.0F;
+    meter.observe(&sample, 1);
+    meter.observe_silence(meter.samples_per_window - 1);
+    EXPECT_FLOAT_EQ(meter.reading().peak, 1.0F);
+    EXPECT_FLOAT_EQ(meter.reading().rms, std::sqrt(1.0F / meter.samples_per_window));
+    meter.observe_silence(2 * meter.samples_per_window);
+    EXPECT_FLOAT_EQ(meter.reading().peak, 0.0F);
+}

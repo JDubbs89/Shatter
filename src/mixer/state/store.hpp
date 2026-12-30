@@ -1,12 +1,15 @@
 #pragma once
 
 #include <filesystem>
+#include <map>
 #include <string>
 #include <string_view>
 #include <vector>
 #include <cstddef>
 
 namespace shatter::mixer::state {
+
+using SendGains = std::map<std::string, float>; // dB by output identity
 
 struct AppSetting {
     std::string identity;
@@ -15,6 +18,7 @@ struct AppSetting {
     bool muted = false;
     std::vector<std::string> output_identities;
     bool has_output_sends = false;
+    SendGains send_db{};
 };
 
 struct StreamSetting {
@@ -25,6 +29,7 @@ struct StreamSetting {
     bool muted = false;
     std::vector<std::string> output_identities;
     bool has_output_sends = false;
+    SendGains send_db{};
 };
 
 struct DeviceBinding {
@@ -48,6 +53,7 @@ struct CaptureSetting {
     float gain_db = 0.0F;
     bool muted = false;
     std::vector<std::string> output_identities;
+    SendGains send_db{};
 };
 
 struct Show {

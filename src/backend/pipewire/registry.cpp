@@ -1,4 +1,7 @@
+#include "backend/pipewire/default_sink.hpp"
+#include "backend/pipewire/device_identity.hpp"
 #include "backend/pipewire/pipewire_backend.hpp"
+#include "mixer/identifiers.hpp"
 
 #include <pipewire/keys.h>
 #include <pipewire/port.h>
@@ -12,6 +15,78 @@
 namespace shatter::backend {
 namespace {
 constexpr char kSpeakerStreamName[] = "shatter.speakers";
+}
+
+void PipeWireBackend::release_metadata()
+{
+    if (!default_metadata_) return;
+    spa_hook_remove(&metadata_listener_);
+    pw_proxy_destroy(reinterpret_cast<pw_proxy*>(default_metadata_));
+    default_metadata_ = nullptr;
+    metadata_id_ = PW_ID_ANY;
+    default_sink_name_.clear();
+    speaker_target_.clear();
+}
+
+// Some desktop switchers move existing playback streams as well as setting
+// the default. Repair only links that bypass a Shatter ingress or a pinned
+// primary. Explicit secondary links to this same device are intentional.
+void PipeWireBackend::check_default_link_locked(const LinkInfo& link)
+{
+    if (!default_metadata_ || default_sink_name_.empty() ||
+        link.output_node == output_channels_[0].node_id) return;
+    const auto target = nodes_.find(link.input_node);
+    if (target == nodes_.end() || target->second.name != default_sink_name_) return;
+    if (auto* stream = find_stream_locked(link.output_node)) {
+        assign_stream_target(*stream);
+        return;
+    }
+    for (const auto& output : output_channels_) {
+        if (!output.in_use || output.capture_source || output.node_id != link.output_node) continue;
+        const auto end = output.assigned_sink_node_ids.begin() + output.assigned_sink_count;
+        if (std::find(output.assigned_sink_node_ids.begin(), end, link.input_node) != end) return;
+        if (const auto* primary = primary_sink_locked(output))
+            pw_metadata_set_property(default_metadata_, output.node_id, "target.object",
+                                     "Spa:String", primary->name.c_str());
+        return;
+    }
+}
+
+void PipeWireBackend::follow_default_sink_locked()
+{
+    const auto& speakers = output_channels_[0];
+    if (!default_metadata_ || speakers.node_id == PW_ID_ANY || default_sink_name_.empty() ||
+        speaker_target_ == default_sink_name_) return;
+    // Metadata, the output stream and the device may arrive in any order.
+    for (const auto& [id, node] : nodes_) {
+        if (node.media_class != "Audio/Sink" || node.name != default_sink_name_ ||
+            !is_output_destination(node)) continue;
+        if (pw_metadata_set_property(default_metadata_, speakers.node_id, "target.object",
+                                     "Spa:String", node.name.c_str()) >= 0) {
+            speaker_target_ = node.name;
+            for (const auto& [link_id, link] : links_) check_default_link_locked(link);
+        }
+        break;
+    }
+}
+
+int PipeWireBackend::on_metadata_property(void* data, std::uint32_t subject, const char* key,
+                                         const char*, const char* value)
+{
+    auto& backend = *static_cast<PipeWireBackend*>(data);
+    if (subject != PW_ID_CORE || (key && std::strcmp(key, "default.audio.sink") != 0)) return 0;
+    std::lock_guard lock(backend.nodes_mutex_);
+    backend.default_sink_name_ = key && value ? default_sink_name(value) : std::string{};
+    if (backend.default_sink_name_.empty()) {
+        // Release a stale target when there is temporarily no default.
+        if (!backend.speaker_target_.empty() && backend.output_channels_[0].node_id != PW_ID_ANY)
+            pw_metadata_set_property(backend.default_metadata_, backend.output_channels_[0].node_id,
+                                     "target.object", nullptr, nullptr);
+        backend.speaker_target_.clear();
+    } else {
+        backend.follow_default_sink_locked();
+    }
+    return 0;
 }
 
 void PipeWireBackend::on_global(void* data, std::uint32_t id, std::uint32_t,
@@ -29,6 +104,11 @@ void PipeWireBackend::on_global(void* data, std::uint32_t id, std::uint32_t,
                 backend.registry_, id, PW_TYPE_INTERFACE_Metadata,
                 std::min<std::uint32_t>(version, PW_VERSION_METADATA), 0));
             if (backend.default_metadata_ != nullptr) {
+                backend.metadata_id_ = id;
+                backend.metadata_events_.version = PW_VERSION_METADATA_EVENTS;
+                backend.metadata_events_.property = &PipeWireBackend::on_metadata_property;
+                pw_metadata_add_listener(backend.default_metadata_, &backend.metadata_listener_,
+                                         &backend.metadata_events_, &backend);
                 std::lock_guard lock(backend.nodes_mutex_);
                 for (std::size_t index = 0; index < backend.allocated_streams_.load(std::memory_order_acquire); ++index) {
                     auto& stream = backend.playback_streams_[index];
@@ -56,6 +136,7 @@ void PipeWireBackend::on_global(void* data, std::uint32_t id, std::uint32_t,
         {
             std::lock_guard lock(backend.nodes_mutex_);
             backend.links_[id] = link;
+            backend.check_default_link_locked(link);
             backend.refresh_output_link_locked();
             for (auto& output : backend.output_channels_)
                 if (output.in_use && output.node_id == link.output_node)
@@ -110,6 +191,14 @@ void PipeWireBackend::on_global(void* data, std::uint32_t id, std::uint32_t,
     if (node.device_identity.empty()) {
         if (const char* path = spa_dict_lookup(props, PW_KEY_OBJECT_PATH)) node.device_identity = path;
     }
+    if (media_class_view == "Audio/Sink") {
+        auto bluetooth = bluetooth_output_identity(node.name);
+        if (!bluetooth.empty()) {
+            node.legacy_device_identity = mixer::stable_device_identity(
+                node.device_identity, output_destination_name(node));
+            node.device_identity = std::move(bluetooth);
+        }
+    }
     if (const char* application = spa_dict_lookup(props, PW_KEY_APP_NAME)) node.application = application;
     if (const char* app_id = spa_dict_lookup(props, PW_KEY_APP_ID)) node.application_id = app_id;
     if (const char* binary = spa_dict_lookup(props, PW_KEY_APP_PROCESS_BINARY)) node.process_binary = binary;
@@ -132,6 +221,7 @@ void PipeWireBackend::on_global(void* data, std::uint32_t id, std::uint32_t,
         backend.nodes_[id] = std::move(node);
         const auto added = backend.nodes_.find(id);
         if (added != backend.nodes_.end() && backend.is_output_destination(added->second)) {
+            if (added->second.name == backend.default_sink_name_) backend.follow_default_sink_locked();
             for (auto& output : backend.output_channels_)
                 if (output.in_use) backend.restore_output_routes_locked(output);
         }
@@ -150,8 +240,13 @@ void PipeWireBackend::on_global_remove(void* data, std::uint32_t id)
     CaptureChannel* removed_capture_source = nullptr;
     {
         std::lock_guard lock(backend.nodes_mutex_);
+        if (id == backend.metadata_id_) backend.release_metadata();
         const auto removed_node = backend.nodes_.find(id);
-        if (removed_node != backend.nodes_.end() && backend.is_output_destination(removed_node->second)) {
+        if (removed_node != backend.nodes_.end() && removed_node->second.name == backend.speaker_target_)
+            backend.speaker_target_.clear();
+        const bool destination_removed = removed_node != backend.nodes_.end() &&
+            backend.is_output_destination(removed_node->second);
+        if (destination_removed) {
             for (auto& output : backend.output_channels_) {
                 if (!output.in_use) continue;
                 for (std::size_t i = 0; i < output.assigned_sink_count; ++i)
@@ -167,12 +262,15 @@ void PipeWireBackend::on_global_remove(void* data, std::uint32_t id)
         if (stream != backend.stream_by_node_.end()) {
             removed = &backend.playback_streams_[stream->second];
             const auto app_identity = backend.app_channels_[removed->channel_index].identity;
-            backend.playback_route_state_[backend.playback_route_key(app_identity, removed->original_name)] = {
+            auto& route = backend.playback_route_state_[backend.playback_route_key(app_identity, removed->original_name)];
+            route = {
                 removed->name,
                 removed->target_gain.load(std::memory_order_relaxed),
                 removed->muted.load(std::memory_order_relaxed),
                 removed->output_mask.load(std::memory_order_relaxed)
             };
+            for (std::size_t i = 0; i < removed->sends.size(); ++i)
+                route.send_gains[i] = removed->sends[i].target.load();
             removed->active.store(false, std::memory_order_release);
             removed->in_use = false;
             removed->process_gate.close();
@@ -190,6 +288,12 @@ void PipeWireBackend::on_global_remove(void* data, std::uint32_t id)
             else ++it;
         }
         backend.refresh_output_link_locked();
+        // A replacement profile can appear before the old node disappears.
+        // Retry once the two profiles no longer have an ambiguous identity.
+        if (destination_removed) {
+            for (auto& output : backend.output_channels_)
+                if (output.in_use) backend.restore_output_routes_locked(output);
+        }
     }
     if (removed_capture_source != nullptr) backend.destroy_capture_channel(*removed_capture_source, false);
     if (removed != nullptr) {

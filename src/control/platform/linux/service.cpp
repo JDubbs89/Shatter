@@ -194,7 +194,7 @@ std::string request_control(std::string_view command)
 
     std::string response;
     std::array<char, 4096> buffer{};
-    while (response.size() < 65536) {
+    while (response.size() < 1024 * 1024) {
         const ssize_t received = recv(fd, buffer.data(), buffer.size(), 0);
         if (received <= 0) break;
         response.append(buffer.data(), static_cast<std::size_t>(received));
@@ -256,10 +256,10 @@ bool restart_current_engine(std::string& error)
     return false;
 }
 
-unsigned short terminal_width() noexcept
+unsigned short terminal_width(unsigned short fallback) noexcept
 {
     struct winsize size {};
-    return ioctl(STDOUT_FILENO, TIOCGWINSZ, &size) == 0 && size.ws_col > 0 ? size.ws_col : 100;
+    return ioctl(STDOUT_FILENO, TIOCGWINSZ, &size) == 0 && size.ws_col > 0 ? size.ws_col : fallback;
 }
 
 } // namespace shatter::control::platform

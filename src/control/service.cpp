@@ -105,6 +105,40 @@ int run_service()
                     if (!startup_show_loaded && !default_config_error.empty())
                         reply += "Startup show error: " + default_config_error + "\n";
                 }
+            } else if (input.starts_with("SEND-INC ") || input.starts_with("SEND-RESET ")) {
+                std::istringstream parsed{std::string(input)};
+                std::string action, scope, source, output, extra, error;
+                float delta = 0;
+                if (!(parsed >> action >> scope >> std::quoted(source) >> std::quoted(output)) ||
+                    (action == "SEND-INC" && !(parsed >> delta)) || (parsed >> extra))
+                    reply = "ERR invalid send adjustment\n";
+                else if (audio_engine.adjust_send_db(scope, source, output, delta, action == "SEND-RESET", error))
+                    reply = "OK send level updated\n";
+                else reply = "ERR " + error + "\n";
+            } else if (input == "ROUTING" || input == "ROUTING-LEVELS") {
+                const auto nodes = audio_engine.routing_snapshot();
+                std::ostringstream frame;
+                frame << input << ' ' << nodes.size() << '\n';
+                for (const auto& node : nodes) {
+                    frame << node.scope << ' ' << std::quoted(node.id) << ' ' << std::quoted(node.name)
+                          << ' ' << std::quoted(node.kind) << ' ' << std::quoted(node.parent)
+                          << ' ' << node.targets.size();
+                    for (const auto& id : node.targets) frame << ' ' << std::quoted(id);
+                    if (input == "ROUTING-LEVELS")
+                        for (float db : node.send_db) frame << ' ' << db;
+                    frame << '\n';
+                }
+                reply = frame.str();
+            } else if (input == "MIXER") {
+                const auto channels = audio_engine.channel_snapshot();
+                std::ostringstream frame;
+                frame << "MIXER " << backend::name(server.kind) << ' ' << audio_engine.available()
+                      << ' ' << channels.size() << ' ' << std::quoted(current_show) << '\n';
+                for (const auto& channel : channels)
+                    frame << channel.scope << ' ' << std::quoted(channel.id) << ' '
+                          << std::quoted(channel.name) << ' ' << channel.gain << ' ' << channel.muted
+                          << ' ' << channel.level.peak << ' ' << channel.level.rms << '\n';
+                reply = frame.str();
             } else if (input == "HEALTH") {
                 reply = audio_engine.health_status();
                 if (!audio_engine.available() && !audio_error.empty())
@@ -158,6 +192,17 @@ int run_service()
                 reply = audio_engine.list_outputs();
             } else if (input == "LIST-ALL") {
                 reply = audio_engine.list_inputs() + "\n" + audio_engine.list_outputs();
+            } else if (input.starts_with("METERS-WIDTH ") || input.starts_with("FADER-STATUS ")) {
+                const bool meters = input.starts_with("METERS-WIDTH ");
+                std::istringstream parsed{std::string(input.substr(input.find(' ') + 1))};
+                unsigned short width = 0;
+                std::string selector, extra;
+                if (!(parsed >> width) || !width) reply = "ERR invalid terminal width\n";
+                else if (meters && (!(parsed >> std::quoted(selector)) || (parsed >> extra)))
+                    reply = "ERR expected METERS-WIDTH <columns> <selector>\n";
+                else if (meters) reply = audio_engine.list_meters(selector, width);
+                else if (parsed >> extra) reply = "ERR invalid terminal width\n";
+                else reply = audio_engine.fader_status(width);
             } else if (input == "METERS") {
                 reply = audio_engine.list_meters();
             } else if (input.starts_with("METERS ")) {

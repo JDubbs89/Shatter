@@ -62,7 +62,7 @@ wireplumber --profile policy >"$test_root/wireplumber.log" 2>&1 &
 wireplumber_pid=$!
 sleep 0.5
 pw-cli create-node adapter '{ factory.name = support.null-audio-sink node.name = shatter-test-speakers node.description = "Shatter Test Speakers" media.class = Audio/Sink audio.position = [ FL FR ] object.linger = true }' >/dev/null
-pw-cli create-node adapter '{ factory.name = support.null-audio-sink node.name = shatter-test-anchor node.description = "Shatter Test Anchor" media.class = Audio/Sink audio.position = [ FL FR ] object.linger = true }' >/dev/null
+pw-cli create-node adapter '{ factory.name = support.null-audio-sink node.name = bluez_output.AA_BB_CC_DD_EE_FF.1 node.description = "Shatter Test Anchor" media.class = Audio/Sink audio.position = [ FL FR ] object.linger = true }' >/dev/null
 pw-cli create-node adapter '{ factory.name = support.null-audio-sink node.name = shatter-test-headphones node.description = "Shatter Test Headphones" device.serial = shatter-test-headphones-serial object.path = shatter-test-headphones-path media.class = Audio/Sink audio.position = [ FL FR ] object.linger = true }' >/dev/null
 pw-cli create-node adapter '{ factory.name = support.null-audio-sink node.name = shatter-test-discord-mic node.description = "Discord Microphone Input Capture" application.name = Discord application.id = com.discordapp.Discord media.class = Stream/Input/Audio audio.position = [ FL FR ] object.linger = true }' >/dev/null
 application_input_node_id=$(pw-cli ls Node | awk '/^[[:space:]]*id [0-9]+,/ { id=$2; sub(/,$/, "", id) } index($0, "node.name = \"shatter-test-discord-mic\"") { print id; exit }')
@@ -72,7 +72,7 @@ if [ -z "$application_input_node_id" ]; then
 fi
 sleep 0.3
 sink_id=$(wpctl status -n | awk '/shatter-test-speakers/ { for (i=1; i<=NF; ++i) if ($i ~ /^[0-9]+\.$/) { id=$i; sub(/\.$/, "", id); print id; exit } }')
-anchor_sink_id=$(wpctl status -n | awk '/shatter-test-anchor/ { for (i=1; i<=NF; ++i) if ($i ~ /^[0-9]+\.$/) { id=$i; sub(/\.$/, "", id); print id; exit } }')
+anchor_sink_id=$(wpctl status -n | awk '/bluez_output.AA_BB_CC_DD_EE_FF.1/ { for (i=1; i<=NF; ++i) if ($i ~ /^[0-9]+\.$/) { id=$i; sub(/\.$/, "", id); print id; exit } }')
 headphones_sink_id=$(wpctl status -n | awk '/shatter-test-headphones/ { for (i=1; i<=NF; ++i) if ($i ~ /^[0-9]+\.$/) { id=$i; sub(/\.$/, "", id); print id; exit } }')
 if [ -z "$sink_id" ]; then
     cat "$test_root/wireplumber.log" >&2
@@ -314,6 +314,33 @@ anchor_device_id=$(listed_device_id "Shatter Test Anchor")
 headphones_device_id=$(listed_device_id "Shatter Test Headphones")
 "$binary" assign out "Headphone Monitor" "$headphones_device_id"
 "$binary" assign app "$app_a_id" "Headphone Monitor"
+# A quick-menu switch changes the effective default without changing the
+# named output, the app sends or the application ingress.
+check_default_switch()
+{
+    wpctl set-default "$1"
+    for attempt in $(seq 1 50); do
+        links=$(pw-link -l)
+        if printf '%s\n' "$links" | awk -v target="$2" '
+            /^[^[:space:]]/ { port=$1 }
+            /\|->/ && port ~ /^shatter.speakers:output_/ {
+                if (index($0, target ":playback_")) matches++
+                else wrong++
+            }
+            /\|->/ && port ~ /^shatter.output.1:output_/ && /bluez_output.AA_BB_CC_DD_EE_FF.1:playback_/ { named++ }
+            /\|->/ && /shatter[.]stream[.][0-9]+:/ { ingress++ }
+            END { exit !(matches == 2 && !wrong && named == 2 && ingress >= 2) }'; then
+            return 0
+        fi
+        sleep 0.1
+    done
+    echo "Default switch to $2 did not preserve independent routes" >&2
+    pw-link -l >&2
+    exit 1
+}
+check_default_switch "$headphones_sink_id" shatter-test-headphones
+check_default_switch "$sink_id" shatter-test-speakers
+
 application_input_listing=$("$binary" --list-out)
 application_input_id=$(printf '%s\n' "$application_input_listing" | awk -F'|' '/Discord Microphone Input Capture/ { id=$2; gsub(/^[[:space:]]+|[[:space:]]+$/, "", id); print id; exit }')
 case "$application_input_listing" in
@@ -490,6 +517,25 @@ if [ "$reconnected_link" -ne 1 ]; then
     echo "$output_listing" >&2
     pw-link -l >&2
     echo "named output did not reconnect to its playback sink" >&2
+    exit 1
+fi
+# Replace the policy-managed primary with a new Bluetooth profile while
+# the independently linked headphones continue to receive the same mix.
+pw-cli destroy "$anchor_sink_id" >/dev/null
+pw-cli create-node adapter '{ factory.name = support.null-audio-sink node.name = bluez_output.AA_BB_CC_DD_EE_FF.2 node.description = "Shatter New Profile" media.class = Audio/Sink audio.position = [ FL FR ] object.linger = true }' >/dev/null
+restored=0
+for attempt in $(seq 1 50); do
+    if [ "$(listed_device_id "Shatter New Profile")" = "$anchor_device_id" ] &&
+       pw-link -l | grep -F -A1 'bluez_output.AA_BB_CC_DD_EE_FF.2:playback_FL' | grep -Fq 'shatter.output.1:output_FL' &&
+       pw-link -l | grep -F -A1 'bluez_output.AA_BB_CC_DD_EE_FF.2:playback_FR' | grep -Fq 'shatter.output.1:output_FR'; then
+        restored=1
+        break
+    fi
+    sleep 0.1
+done
+if [ "$restored" -ne 1 ]; then
+    pw-link -l >&2
+    echo "Bluetooth primary route did not survive a profile change" >&2
     exit 1
 fi
 record_monitor "$test_root/named-output.raw" 96000 shatter-test-headphones

@@ -21,6 +21,16 @@ void PeakRmsMeter::observe(const float* samples, std::size_t count) noexcept
     for (std::size_t index = 0; index < count; ++index) observe_sample(samples[index]);
 }
 
+void PeakRmsMeter::observe_silence(std::size_t count) noexcept
+{
+    while (count >= samples_per_window - window_samples_) {
+        count -= samples_per_window - window_samples_;
+        window_samples_ = samples_per_window - 1;
+        observe_sample(0.0F);
+    }
+    window_samples_ += count;
+}
+
 void PeakRmsMeter::observe_ramped(const float* samples, std::size_t frames, std::size_t channels,
                                   float gain, float gain_increment) noexcept
 {

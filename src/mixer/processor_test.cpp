@@ -37,7 +37,6 @@ protected:
         for (auto& stream : streams) {
             stream.in_use = true;
             stream.active.store(true);
-            stream.smoothed_send_gain.fill(1.0F);
         }
         for (auto& output : outputs) output.linked.store(true);
     }
@@ -103,14 +102,42 @@ TEST_F(ProcessorTest, ExplicitStreamSendRetainsStreamAndAppGain)
     streams[0].output_mask.store(2);
     streams[0].target_gain.store(0.5F);
     streams[0].smoothed_gain = 0.5F;
-    streams[0].smoothed_send_gain.fill(0.5F);
+    streams[0].sends[1].target.store(0.5F);
 
     feed(streams[0], input);
     const auto app_send = render(0);
     const auto stream_send = render(1);
 
     for (const auto sample : app_send) EXPECT_FLOAT_EQ(sample, 0.125F);
-    for (const auto sample : stream_send) EXPECT_FLOAT_EQ(sample, 0.125F);
+    for (const auto sample : stream_send) EXPECT_FLOAT_EQ(sample, 0.0625F);
+}
+
+TEST_F(ProcessorTest, IndependentPostFaderSendsRampWithoutChangingOtherOutputs)
+{
+    constexpr std::array<float, 8> input{1, 1, 1, 1, 1, 1, 1, 1};
+    allocated_streams.store(1);
+    streams[0].output_mask.store(2);
+    apps[0].sends[1].previous = 1.0F;
+    streams[0].sends[1].previous = 1.0F;
+    captures[0].sends[1].previous = 1.0F;
+    apps[0].sends[1].target.store(0.5F);
+    streams[0].sends[1].target.store(0.25F);
+    captures[0].in_use.store(true);
+    captures[0].output_mask.store(2);
+    captures[0].sends[1].target.store(0.125F);
+    for (int i = 0; i < 2; ++i) {
+        feed(streams[0], input);
+        RuntimeProfiler::Scope profile(profiler, RuntimeProfiler::Callback::input);
+        processor.process_capture(captures[0], input.data(), 4, processor.output_generations(), profile);
+        EXPECT_EQ(render(0), input);
+        const auto mix = render(1);
+        if (!i) {
+            EXPECT_FLOAT_EQ(mix[0], 3.0F);
+            EXPECT_FLOAT_EQ(mix[2], 2.46875F);
+        } else {
+            for (float sample : mix) EXPECT_FLOAT_EQ(sample, 0.875F);
+        }
+    }
 }
 
 TEST_F(ProcessorTest, MutingAppRampsToSilenceAndPersistsAcrossBuffers)
@@ -147,6 +174,42 @@ TEST_F(ProcessorTest, InputAcquiredBeforeOutputReuseIsDiscarded)
 
     for (const auto sample : reused_output) EXPECT_FLOAT_EQ(sample, 0.0F);
     for (const auto sample : unaffected_output) EXPECT_FLOAT_EQ(sample, 1.0F);
+}
+
+TEST_F(ProcessorTest, StalledOutputCatchesUpWithoutInterruptingTheOtherOutput)
+{
+    allocated_streams.store(1);
+    apps[0].output_mask.store(1);
+    streams[0].output_mask.store(2);
+    std::array<float, 8> input{};
+    for (int block = 1; block <= 10000; ++block) {
+        input.fill(static_cast<float>(block));
+        feed(streams[0], input);
+        EXPECT_EQ(render(0), input);
+        if (block <= 10) continue;
+        const auto delayed = render(1);
+        for (float sample : delayed) ASSERT_FLOAT_EQ(sample, block - 1);
+    }
+    EXPECT_EQ(xruns.snapshot().input_overrun_frames, 9 * 4);
+    EXPECT_EQ(xruns.snapshot().playback_underrun_frames, 0);
+}
+
+TEST_F(ProcessorTest, OneLateCallbackDoesNotDropPlayback)
+{
+    allocated_streams.store(1);
+    std::array<float, 8> input{};
+    for (int block = 1; block <= 1000; block += 2) {
+        input.fill(static_cast<float>(block));
+        feed(streams[0], input);
+        input.fill(static_cast<float>(block + 1));
+        feed(streams[0], input);
+        EXPECT_FLOAT_EQ(render(0)[0], block);
+        EXPECT_EQ(render(0), input);
+        EXPECT_FLOAT_EQ(render(1)[0], block);
+        EXPECT_EQ(render(1), input);
+    }
+    EXPECT_EQ(xruns.snapshot().input_overrun_frames, 0);
+    EXPECT_EQ(xruns.snapshot().playback_underrun_frames, 0);
 }
 
 TEST_F(ProcessorTest, ShutdownFadeContinuesAcrossBuffers)

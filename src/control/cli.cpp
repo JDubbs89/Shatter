@@ -1,7 +1,9 @@
 #include "control/cli.hpp"
+#include "control/tui.hpp"
 #include "control/service.hpp"
 #include "control/platform/service.hpp"
 #include "mixer/state/store.hpp"
+#include "mixer/presentation.hpp"
 
 #include <charconv>
 #include <chrono>
@@ -20,7 +22,8 @@ namespace shatter::control {
 namespace {
 
 constexpr std::string_view kUsage =
-    "Usage: shatter start [engine|profile]\n"
+    "Usage: shatter\n"
+    "       shatter start [engine|profile]\n"
     "       shatter restart\n"
     "       shatter status [engine]\n"
     "       shatter health\n"
@@ -55,6 +58,57 @@ constexpr std::string_view kStartupBanner = R"( ______     __  __     ______    
   ╲╱_____╱   ╲╱_╱╲╱_╱   ╲╱_╱╲╱_╱     ╲╱_╱     ╲╱_╱   ╲╱_____╱   ╲╱_╱ ╱_╱
                                                                         )";
 
+// Non-interactive tools such as watch can request the terminal layout too.
+unsigned short display_width()
+{
+    if (const auto* value = std::getenv("SHATTER_COLUMNS")) {
+        const std::string_view text(value);
+        unsigned short columns = 0;
+        const auto end = text.data() + text.size();
+        const auto parsed = std::from_chars(text.data(), end, columns);
+        if (parsed.ec == std::errc{} && parsed.ptr == end) return columns;
+    }
+    return platform::terminal_width(0);
+}
+
+std::string display(std::string_view text)
+{
+    return mixer::presentation::wrap_text(text, display_width());
+}
+
+std::string usage()
+{
+    const auto width = display_width();
+    if (!width || width >= 100) return std::string(kUsage);
+    std::istringstream commands{std::string(kUsage)};
+    std::string result = display("Usage\n"), command;
+    while (std::getline(commands, command)) {
+        // Drop the wide layout's seven-character prefix and indent continuations.
+        const auto indent = width > 8 ? 2 : 0;
+        std::istringstream parts(mixer::presentation::wrap_text(command.substr(7), width - indent));
+        std::string part;
+        bool first = true;
+        while (std::getline(parts, part)) {
+            if (!first) result.append(indent, ' ');
+            result += part + '\n';
+            first = false;
+        }
+    }
+    return result;
+}
+
+int print_reply(std::string_view command)
+{
+    const auto response = request(command);
+    if (response.empty()) {
+        std::cerr << display("Shatter engine is unavailable; run `shatter start` first.\n");
+        return 1;
+    }
+    const bool failed = response.starts_with("ERR ");
+    (failed ? std::cerr : std::cout) << display(response);
+    return failed ? 1 : 0;
+}
+
 bool is_running()
 {
     return shatter::control::request("PING").starts_with("OK running");
@@ -75,7 +129,9 @@ int start_engine(const char* executable)
 
     for (int attempt = 0; attempt < 400; ++attempt) {
         if (is_running()) {
-            std::cout << kStartupBanner << "\nShatter engine started.\n";
+            const auto width = display_width();
+            if (!width || width >= 74) std::cout << kStartupBanner << '\n';
+            std::cout << display("Shatter engine started.\n");
             return 0;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
@@ -131,8 +187,20 @@ int run_cli(int argc, char** argv)
     if (argc == 2 && std::string_view(argv[1]) == kEngineArgument) {
         return run_engine();
     }
+    if (argc == 1 && interactive_terminal()) {
+        try {
+            return run_tui(request, [&] {
+                std::string error;
+                if (!platform::launch_detached_engine(argv[0], error))
+                    throw std::runtime_error("Could not start Shatter engine: " + error);
+            });
+        } catch (const std::exception& error) {
+            std::cerr << "Shatter terminal: " << error.what() << '\n';
+            return 1;
+        }
+    }
     if (argc == 1 || (argc == 2 && std::string_view(argv[1]) == "help")) {
-        std::cout << kUsage;
+        std::cout << usage();
         return 0;
     }
 
@@ -250,11 +318,7 @@ int run_cli(int argc, char** argv)
             command << (std::string_view(argv[1]) == "--make-out" ? "OUTPUT-MAKE " : "OUTPUT-DELETE ")
                     << std::quoted(argv[2]);
             if (argc == 4) command << ' ' << argv[3];
-            const std::string response = shatter::control::request(command.str());
-            if (response.empty()) { std::cerr << "Shatter engine is unavailable; run `shatter start` first.\n"; return 1; }
-            if (response.starts_with("ERR ")) { std::cerr << response; return 1; }
-            std::cout << response;
-            return 0;
+            return print_reply(command.str());
         }
         if (argc == 4 && (std::string_view(argv[1]) == "--assign-output" ||
                           std::string_view(argv[1]) == "--unassign-output" ||
@@ -267,11 +331,7 @@ int run_cli(int argc, char** argv)
             if (output_sink) command << (assigned ? "OUTPUT-DEVICE-ASSIGN " : "OUTPUT-DEVICE-UNASSIGN ");
             else command << (assigned ? "APP-OUTPUT-ASSIGN " : "APP-OUTPUT-UNASSIGN ");
             command << std::quoted(argv[2]) << ' ' << std::quoted(argv[3]);
-            const std::string response = shatter::control::request(command.str());
-            if (response.empty()) { std::cerr << "Shatter engine is unavailable; run `shatter start` first.\n"; return 1; }
-            if (response.starts_with("ERR ")) { std::cerr << response; return 1; }
-            std::cout << response;
-            return 0;
+            return print_reply(command.str());
         }
         if (argc == 5 && (std::string_view(argv[1]) == "--assign-input-output" ||
                           std::string_view(argv[1]) == "--unassign-input-output")) {
@@ -279,54 +339,40 @@ int run_cli(int argc, char** argv)
             std::ostringstream command;
             command << (assigned ? "INPUT-OUTPUT-ASSIGN " : "INPUT-OUTPUT-UNASSIGN ")
                     << std::quoted(argv[2]) << ' ' << std::quoted(argv[3]) << ' ' << std::quoted(argv[4]);
-            const std::string response = shatter::control::request(command.str());
-            if (response.empty()) { std::cerr << "Shatter engine is unavailable; run `shatter start` first.\n"; return 1; }
-            if (response.starts_with("ERR ")) { std::cerr << response; return 1; }
-            std::cout << response;
-            return 0;
+            return print_reply(command.str());
         }
         if (argc == 2) {
             const std::string_view command(argv[1]);
             std::string_view request_command;
             std::string dynamic_command;
+            const auto width = display_width();
             if (command == "--fader-status") {
-                request_command = "FADER-STATUS";
+                dynamic_command = width ? "FADER-STATUS " + std::to_string(width) : "FADER-STATUS";
+                request_command = dynamic_command;
             } else if (command == "--list-in" || command == "--list-out" || command == "--list-all") {
-                const unsigned short width = shatter::control::platform::terminal_width();
                 const std::string_view list_command = command == "--list-in" ? "LIST-IN "
                     : command == "--list-out" ? "LIST-OUT " : "LIST-ALL ";
                 dynamic_command = std::string(list_command) + std::to_string(width);
                 request_command = dynamic_command;
             } else if (command == "--meters") {
-                request_command = "METERS";
+                dynamic_command = width ? "METERS-WIDTH " + std::to_string(width) + " \"\"" : "METERS";
+                request_command = dynamic_command;
             } else if (command == "--profile-start") {
                 request_command = "PROFILE-START";
             } else if (command == "--profile-stop") {
                 request_command = "PROFILE-STOP";
             }
             if (!request_command.empty()) {
-                const std::string response = shatter::control::request(request_command);
-                if (response.empty()) {
-                    std::cerr << "Shatter engine is unavailable; run `shatter start` first.\n";
-                    return 1;
-                }
-                if (response.starts_with("ERR ")) {
-                    std::cerr << response;
-                    return 1;
-                }
-                std::cout << response;
-                return 0;
+                return print_reply(request_command);
             }
         }
 
         if (argc == 3 && std::string_view(argv[1]) == "--meters") {
             std::ostringstream command;
-            command << "METERS " << std::quoted(argv[2]);
-            const std::string response = shatter::control::request(command.str());
-            if (response.empty()) { std::cerr << "Shatter engine is unavailable; run `shatter start` first.\n"; return 1; }
-            if (response.starts_with("ERR ")) { std::cerr << response; return 1; }
-            std::cout << response;
-            return 0;
+            if (const auto width = display_width()) command << "METERS-WIDTH " << width << ' ';
+            else command << "METERS ";
+            command << std::quoted(argv[2]);
+            return print_reply(command.str());
         }
 
         if (argc == 3 && (std::string_view(argv[1]) == "--config-save" ||
@@ -334,11 +380,7 @@ int run_cli(int argc, char** argv)
             std::ostringstream command;
             command << (std::string_view(argv[1]) == "--config-save" ? "CONFIG-SAVE " : "CONFIG-LOAD ")
                     << std::quoted(argv[2]);
-            const std::string response = shatter::control::request(command.str());
-            if (response.empty()) { std::cerr << "Shatter engine is unavailable; run `shatter start` first.\n"; return 1; }
-            if (response.starts_with("ERR ")) { std::cerr << response; return 1; }
-            std::cout << response;
-            return 0;
+            return print_reply(command.str());
         }
 
         if (argc == 5 && std::string_view(argv[1]) == "--set-gain") {
@@ -358,17 +400,7 @@ int run_cli(int argc, char** argv)
             command_builder << "GAIN " << (scope == "app" ? "APP " : scope == "stream" ? "STREAM " : "OUTPUT ")
                             << std::quoted(argv[3]) << ' ' << std::to_string(decibels);
             const std::string command = command_builder.str();
-            const std::string response = shatter::control::request(command);
-            if (response.empty()) {
-                std::cerr << "Shatter engine is unavailable; run `shatter start` first.\n";
-                return 1;
-            }
-            if (response.starts_with("ERR ")) {
-                std::cerr << response;
-                return 1;
-            }
-            std::cout << response;
-            return 0;
+            return print_reply(command);
         }
 
         if (argc == 5 && (std::string_view(argv[1]) == "--set-fader" ||
@@ -397,17 +429,7 @@ int run_cli(int argc, char** argv)
             std::ostringstream command_builder;
             command_builder << (relative ? "FADER-INC " : "FADER-SET ")
                             << scope << ' ' << std::quoted(argv[3]) << ' ' << value;
-            const std::string response = shatter::control::request(command_builder.str());
-            if (response.empty()) {
-                std::cerr << "Shatter engine is unavailable; run `shatter start` first.\n";
-                return 1;
-            }
-            if (response.starts_with("ERR ")) {
-                std::cerr << response;
-                return 1;
-            }
-            std::cout << response;
-            return 0;
+            return print_reply(command_builder.str());
         }
 
         if (argc == 5 && std::string_view(argv[1]) == "--set-mute") {
@@ -423,17 +445,7 @@ int run_cli(int argc, char** argv)
                                             scope == "capture" ? "CAPTURE " : "OUTPUT ")
                             << std::quoted(argv[3]) << ' ' << value;
             const std::string command = command_builder.str();
-            const std::string response = shatter::control::request(command);
-            if (response.empty()) {
-                std::cerr << "Shatter engine is unavailable; run `shatter start` first.\n";
-                return 1;
-            }
-            if (response.starts_with("ERR ")) {
-                std::cerr << response;
-                return 1;
-            }
-            std::cout << response;
-            return 0;
+            return print_reply(command);
         }
 
         if (argc == 5 && std::string_view(argv[1]) == "--rename") {
@@ -445,28 +457,11 @@ int run_cli(int argc, char** argv)
             std::ostringstream command_builder;
             command_builder << "RENAME " << (scope == "app" ? "APP " : "STREAM ")
                             << std::quoted(argv[3]) << ' ' << std::quoted(argv[4]);
-            const std::string response = shatter::control::request(command_builder.str());
-            if (response.empty()) {
-                std::cerr << "Shatter engine is unavailable; run `shatter start` first.\n";
-                return 1;
-            }
-            if (response.starts_with("ERR ")) {
-                std::cerr << response;
-                return 1;
-            }
-            std::cout << response;
-            return 0;
+            return print_reply(command_builder.str());
         }
 
         if (argc == 3 && std::string_view(argv[1]) == "--set-capture-source") {
-            const std::string response = shatter::control::request("CAPTURE-SOURCE " + std::string(argv[2]));
-            if (response.empty()) {
-                std::cerr << "Shatter engine is unavailable; run `shatter start` first.\n";
-                return 1;
-            }
-            if (response.starts_with("ERR ")) { std::cerr << response; return 1; }
-            std::cout << response;
-            return 0;
+            return print_reply("CAPTURE-SOURCE " + std::string(argv[2]));
         }
 
         if (argc == 3 && std::string_view(argv[1]) == "--set-capture-gain") {
@@ -477,11 +472,7 @@ int run_cli(int argc, char** argv)
                 std::cerr << "Capture gain must be a number in dB.\n";
                 return 2;
             }
-            const std::string response = shatter::control::request("CAPTURE-GAIN " + std::to_string(decibels));
-            if (response.empty()) { std::cerr << "Shatter engine is unavailable; run `shatter start` first.\n"; return 1; }
-            if (response.starts_with("ERR ")) { std::cerr << response; return 1; }
-            std::cout << response;
-            return 0;
+            return print_reply("CAPTURE-GAIN " + std::to_string(decibels));
         }
 
         if (argc == 3 && std::string_view(argv[1]) == "--set-capture-send") {
@@ -490,25 +481,15 @@ int run_cli(int argc, char** argv)
                 std::cerr << "Usage: shatter --set-capture-send <on|off>\n";
                 return 2;
             }
-            const std::string response = shatter::control::request("CAPTURE-SEND " + std::string(value));
-            if (response.empty()) { std::cerr << "Shatter engine is unavailable; run `shatter start` first.\n"; return 1; }
-            if (response.starts_with("ERR ")) { std::cerr << response; return 1; }
-            std::cout << response;
-            return 0;
+            return print_reply("CAPTURE-SEND " + std::string(value));
         }
 
         if (argc == 2 && std::string_view(argv[1]) == "--engine-health") {
-            const std::string response = shatter::control::request("HEALTH");
-            if (response.empty()) {
-                std::cerr << "Shatter engine is unavailable; run `shatter start` first.\n";
-                return 1;
-            }
-            std::cout << response;
-            return 0;
+            return print_reply("HEALTH");
         }
 
         if (argc != 2) {
-            std::cerr << kUsage;
+            std::cerr << usage();
             return 2;
         }
 
@@ -522,11 +503,11 @@ int run_cli(int argc, char** argv)
         if (command == "status") {
             const std::string response = shatter::control::request("STATUS");
             if (response.starts_with("OK running audio-ready")) {
-                std::cout << "Shatter engine is running; audio backend is ready.\n";
+                std::cout << display("Shatter engine is running; audio backend is ready.\n");
                 const auto newline = response.find('\n');
-                if (newline != std::string::npos) std::cout << response.substr(newline + 1);
+                if (newline != std::string::npos) std::cout << display(response.substr(newline + 1));
             } else if (response.starts_with("OK running audio-unavailable:")) {
-                std::cout << "Shatter engine is running; " << response.substr(std::string("OK running ").size());
+                std::cout << display("Shatter engine is running; " + response.substr(std::string("OK running ").size()));
             } else {
                 std::cout << "Shatter engine is stopped.\n";
             }
@@ -546,7 +527,7 @@ int run_cli(int argc, char** argv)
         return 1;
     }
 
-    std::cerr << kUsage;
+    std::cerr << usage();
     return 2;
 }
 

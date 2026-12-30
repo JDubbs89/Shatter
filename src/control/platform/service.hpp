@@ -31,6 +31,6 @@ bool notify_control(std::string_view command, std::string& error);
 // Linux replaces the process image; Windows launches a fresh detached process.
 bool restart_current_engine(std::string& error);
 bool launch_detached_engine(std::string_view executable, std::string& error);
-unsigned short terminal_width() noexcept;
+unsigned short terminal_width(unsigned short fallback = 100) noexcept;
 
 } // namespace shatter::control::platform

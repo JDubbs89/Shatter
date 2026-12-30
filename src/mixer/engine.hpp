@@ -119,6 +119,14 @@ public:
         }
     }
 
+    bool adjust_send_db(std::string_view scope, std::string_view source, std::string_view output,
+                        float delta, bool reset, std::string& error) override
+    {
+        if constexpr (MixingBackend<Backend>)
+            return backend_->channel_controls().adjust_send_db(scope, source, output, delta, reset, error);
+        else return unsupported(error);
+    }
+
     bool set_fader_db(std::string_view scope, std::string_view selector, float decibels, bool minimum, std::string& error) override
     {
         if constexpr (MixingBackend<Backend>) {
@@ -254,10 +262,22 @@ public:
         }
     }
 
-    std::string list_meters(std::string_view selector = {}) const override
+    RoutingSnapshot routing_snapshot() const override
+    {
+        if constexpr (requires(Backend& b) { b.routing_snapshot(); }) return backend_->routing_snapshot();
+        return {};
+    }
+
+    std::vector<ChannelSnapshot> channel_snapshot() const override
+    {
+        if constexpr (MixingBackend<Backend>) return backend_->channel_controls().channel_snapshot();
+        return {};
+    }
+
+    std::string list_meters(std::string_view selector = {}, std::size_t width = 0) const override
     {
         if constexpr (MixingBackend<Backend>) {
-            return backend_->channel_controls().list_meters(selector);
+            return backend_->channel_controls().list_meters(selector, width);
         } else if constexpr (requires(Backend& b) { b.list_meters(selector); }) {
             return backend_->list_meters(selector);
         } else {
@@ -265,10 +285,10 @@ public:
         }
     }
 
-    std::string fader_status() const override
+    std::string fader_status(std::size_t width = 0) const override
     {
         if constexpr (MixingBackend<Backend>) {
-            return backend_->channel_controls().fader_status();
+            return backend_->channel_controls().fader_status(width);
         } else if constexpr (requires(Backend& b) { b.fader_status(); }) {
             return backend_->fader_status();
         } else {
