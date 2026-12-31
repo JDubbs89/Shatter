@@ -1,4 +1,5 @@
 #include "backend/pipewire/pipewire_backend.hpp"
+#include "mixer/device_link.hpp"
 
 #include <pipewire/keys.h>
 #include <pipewire/stream.h>
@@ -35,7 +36,13 @@ void PipeWireBackend::handle_playback_node(std::uint32_t node_id, NodeInfo node)
         if (stream_by_node_.contains(node_id)) {
             return;
         }
-        if (!node.application_id.empty()) {
+        if (const auto key = mixer::device_link_key(node.application_id, node.name); !key.empty()) {
+            // Transport helpers can share a binary and change node names on restart.
+            const std::string stable_key(key);
+            node.identity = "device-link:" + stable_key;
+            node.application = stable_key;
+            node.name = "Playback from " + stable_key;
+        } else if (!node.application_id.empty()) {
             node.identity = "app-id:" + node.application_id;
         } else if (!node.process_binary.empty()) {
             node.identity = "binary:" + node.process_binary;
@@ -68,6 +75,7 @@ void PipeWireBackend::handle_playback_node(std::uint32_t node_id, NodeInfo node)
         stream = &playback_streams_[stream_index];
         stream->backend = this;
         stream->meter.reset();
+        stream->peer_tap.reset();
         stream->in_use = true;
         stream->target_gain.store(1.0F, std::memory_order_relaxed);
         stream->muted.store(false, std::memory_order_relaxed);

@@ -15,6 +15,7 @@ struct ChannelSnapshot {
     float gain;
     bool muted;
     meter::Reading level;
+    std::string link_kind{};
 };
 
 // Direct edges only. A stream's parent app may independently feed an output.

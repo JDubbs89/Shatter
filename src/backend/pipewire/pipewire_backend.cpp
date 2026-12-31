@@ -400,7 +400,9 @@ std::string PipeWireBackend::list_inputs(std::size_t width) const
         input_rows.push_back({channel.id + " / app", channel.name,
             format_gain(channel.target_gain.load()),
             channel.muted.load() ? "yes" : "no",
-            has_stream ? "App channel mix" : "No active playback streams",
+            channel.identity.starts_with("device-link:") ?
+                std::string(channel.link_peer ? "[P2P IN]" : "[PLAY]") + (has_stream ? "" : " (idle)") :
+                (has_stream ? "App channel mix" : "No active playback streams"),
             send_names(channel.output_mask.load(std::memory_order_relaxed))});
     }
     if (channel_count == 0) {
@@ -460,7 +462,7 @@ std::string PipeWireBackend::list_outputs(std::size_t width) const
                 } else {
                     const std::string sink_name = output_destination_name(target->second);
                     route = output_destination_selector(target->second) + " (" + (width ? sink_name : fit_column(sink_name, 12)) + ")";
-                    if (target->second.media_class == "Stream/Input/Audio") route += " [input]";
+                    if (target->second.media_class == "Stream/Input/Audio" && !target->second.link_destination()) route += " [input]";
                 }
             }
             output_rows.push_back({output_name, output_identity, output_type, format_gain(output.target_gain.load()),
@@ -494,7 +496,7 @@ std::string PipeWireBackend::list_outputs(std::size_t width) const
     std::vector<NodeInfo> playback_sinks;
     for (const auto& [id, node] : nodes_) {
         (void)id;
-        if (node.media_class == "Audio/Sink" && !node.name.starts_with("shatter.stream.")) {
+        if (node.link_destination() || (node.media_class == "Audio/Sink" && !node.name.starts_with("shatter.stream."))) {
             playback_sinks.push_back(node);
         }
     }
@@ -504,7 +506,8 @@ std::string PipeWireBackend::list_outputs(std::size_t width) const
     std::vector<TableRow> sink_rows;
     for (const auto& node : playback_sinks) {
         const std::string name = output_destination_name(node);
-        sink_rows.push_back({mixer::make_stable_selector_id("device", mixer::stable_device_identity(node.device_identity, name)), name});
+        const std::string badge = !node.link_destination() ? "" : node.link_peer ? "[P2P OUT] " : "[SEND] ";
+        sink_rows.push_back({output_destination_selector(node), badge + name});
     }
     if (playback_sinks.empty()) {
         sink_rows.push_back({"-", "No playback devices found"});
@@ -515,7 +518,7 @@ std::string PipeWireBackend::list_outputs(std::size_t width) const
     std::vector<NodeInfo> application_inputs;
     for (const auto& [id, node] : nodes_) {
         (void)id;
-        if (node.media_class == "Stream/Input/Audio") application_inputs.push_back(node);
+        if (node.media_class == "Stream/Input/Audio" && !node.link_destination()) application_inputs.push_back(node);
     }
     std::sort(application_inputs.begin(), application_inputs.end(), [](const NodeInfo& left, const NodeInfo& right) {
         if (left.application != right.application) return left.application < right.application;
@@ -729,6 +732,7 @@ bool PipeWireBackend::add_capture_channel(const NodeInfo& source, std::string& e
         if (!channel->in_use) {
             new_channel = true;
             channel->backend = this;
+            channel->peer_tap.reset();
             channel->in_use = true;
             channel->name = name;
             channel->identity = identity;
@@ -954,6 +958,12 @@ void PipeWireBackend::cleanup()
         output.linked.store(false, std::memory_order_release);
         output.in_use = index == 0;
     }
+    if (peer_timer_) {
+        pw_loop_destroy_source(pw_main_loop_get_loop(main_loop_),peer_timer_);
+        peer_timer_ = nullptr;
+    }
+    device_links_.clear();
+    browser_.reset();
     release_metadata();
     if (registry_ != nullptr) {
         if (core_ != nullptr) {

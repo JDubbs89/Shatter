@@ -143,6 +143,56 @@ wait_for_apps()
 }
 
 inputs=$(wait_for_apps 1)
+if [ "${3:-}" = link ]; then
+    # A second console on loopback receives one shared channel and returns it.
+    # The returned channel stays unrouted, so it cannot feed back.
+    if ! result=$("$binary" link peer TestLink 2>&1); then
+        echo "$result" >&2
+        exit 1
+    fi
+    printf '%s\n' "$result" | sed -n 's/.*Code \([0-9]\{8\}\).*/\1/p' | "$4" &
+    playback_pids="$playback_pids $!"
+    wait_for_channels()
+    {
+        for attempt in $(seq 1 80); do
+            if "$binary" link channels TestLink | grep -Eq "$1"; then return 0; fi
+            sleep 0.1
+        done
+        "$binary" link channels TestLink >&2
+        "$binary" list all >&2
+        echo "Peer channels never matched: $1" >&2
+        exit 1
+    }
+    wait_for_channels '^local app:[^ ]+ off 0 0 "TestAppA"'
+    source=$("$binary" link channels TestLink | awk '$2 ~ /^app:/ {print $2; exit}')
+    wait_for_channels '^remote 1\.1 route 0 0 "Echo"'
+    if "$binary" link edit TestLink 1.1 down; then echo "edited a listen-only channel" >&2; exit 1; fi
+    "$binary" link share TestLink "$source" route
+    heard=0
+    for attempt in $(seq 1 80); do
+        if "$binary" meters | awk -F'|' '/TestLink \/ Echo/ {for (i=1;i<=NF;++i) if ($i ~ /^ *-[0-9.]+ *(dBFS)? *$/ && $i+0 > -60) ok=1} END {exit !ok}'; then
+            heard=1
+            break
+        fi
+        sleep 0.1
+    done
+    if [ "$heard" -ne 1 ]; then
+        "$binary" link channels TestLink >&2
+        "$binary" meters >&2
+        pw-cli ls Node | grep node.name >&2
+        echo "No playback on the shared return channel" >&2
+        exit 1
+    fi
+    # The peer has been requesting gain changes. None may apply until allowed.
+    wait_for_channels '^local app:[^ ]+ route 0 0 "TestAppA"'
+    "$binary" link share TestLink "$source" edit
+    wait_for_channels '^local app:[^ ]+ edit -1 0 "TestAppA"'
+    "$binary" link share TestLink "$source" off
+    wait_for_channels '^local app:[^ ]+ off -1 0 "TestAppA"'
+    "$binary" link stop TestLink
+    "$binary" link list | grep -F 'No device links'
+    exit 0
+fi
 if printf '%s\n' "$inputs" | grep -Eq 'PipeWire|sink-[0-9]+|source-[0-9]+'; then
     echo "input listing exposed a backend-specific selector: $inputs" >&2
     exit 1

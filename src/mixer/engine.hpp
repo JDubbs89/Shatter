@@ -33,6 +33,14 @@ public:
         return backend_->start(error);
     }
 
+    bool device_link(const DeviceLink& link, std::string& result) override
+    {
+        if constexpr (requires(Backend& b) { b.device_link(link, result); })
+            return backend_->device_link(link, result);
+        result = "Device links require PipeWire";
+        return false;
+    }
+
     void stop() override
     {
         backend_->stop();

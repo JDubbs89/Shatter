@@ -184,6 +184,26 @@ TEST(EngineTest, SendEditsRequireADirectRouteAndLeaveTheFaderAlone)
     EXPECT_FLOAT_EQ(backend.apps[0].sends[1].target.load(), 1);
 }
 
+TEST(EngineTest, DeviceLinkUsesTheNormalChannelAndSendControls)
+{
+    MemoryBackend backend;
+    backend.apps[0].identity = "device-link:Phone";
+    auto controls = backend.channel_controls();
+    std::string error;
+    EXPECT_TRUE(controls.set_app_gain_db("app-music", -3, error));
+    EXPECT_TRUE(controls.adjust_send_db("app", "app-music", "output-1", -6, false, error));
+    auto nodes = controls.routing_snapshot_locked();
+    EXPECT_EQ(nodes[0].scope, "app");
+    EXPECT_EQ(nodes[0].kind, "device link");
+    EXPECT_EQ(controls.channel_snapshot()[0].link_kind, "device link");
+    backend.apps[0].link_peer = true;
+    backend.apps[0].name = "Renamed";
+    EXPECT_EQ(controls.routing_snapshot_locked()[0].kind, "peer link");
+    EXPECT_EQ(controls.channel_snapshot()[0].link_kind, "peer link");
+    EXPECT_NEAR(nodes[0].send_db.at(1), -6, 0.001);
+    EXPECT_EQ(nodes[0].send_db.at(0), 0);
+}
+
 TEST(EngineTest, RouteSnapshotDistinguishesStreamSendsFromParentAndVirtualOutputs)
 {
     MemoryBackend backend;

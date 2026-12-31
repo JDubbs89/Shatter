@@ -8,6 +8,8 @@
 
 namespace shatter::control {
 
+std::string link_badge(std::string_view kind, std::string_view scope);
+
 struct RouteItem {
     std::string scope, id, name;
     std::string label, detail, command;

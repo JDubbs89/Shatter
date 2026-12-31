@@ -55,6 +55,7 @@ std::string PipeWireBackend::capture_source_name(const NodeInfo& node)
 
 std::string PipeWireBackend::output_destination_identity(const NodeInfo& node)
 {
+    if (node.link_destination()) return "device-link:" + node.name;
     if (node.media_class == "Stream/Input/Audio") {
         const std::string name = node.name.empty() ? node.description : node.name;
         const auto identity = mixer::stable_application_input_identity(node.application_id, node.process_binary,
@@ -68,7 +69,7 @@ std::string PipeWireBackend::output_destination_identity(const NodeInfo& node)
 std::string PipeWireBackend::output_destination_selector(const NodeInfo& node)
 {
     const auto identity = output_destination_identity(node);
-    return mixer::make_stable_selector_id(node.media_class == "Stream/Input/Audio" ? "input" : "device", identity);
+    return mixer::make_stable_selector_id(node.media_class == "Stream/Input/Audio" && !node.link_destination() ? "input" : "device", identity);
 }
 
 void PipeWireBackend::refresh_output_link_locked()
@@ -282,6 +283,7 @@ bool PipeWireBackend::make_output_at_locked(std::string name, std::size_t slot, 
         if (output.in_use) { error = "configuration output slot is already in use"; return false; }
         output.input_generation.fetch_add(1, std::memory_order_acq_rel);
         output.backend = this;
+        output.peer_tap.reset();
         output.in_use = true;
         output.capture_source = capture_source;
         output.target_gain.store(1.0F, std::memory_order_relaxed);

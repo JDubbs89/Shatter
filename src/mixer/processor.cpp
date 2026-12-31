@@ -36,6 +36,7 @@ void Processor::process_playback(PlaybackStream& stream, const float* samples, s
         ? 0.0F : stream.target_gain.load(std::memory_order_relaxed);
     const float increment = frames == 0 ? 0.0F
         : (target - stream.smoothed_gain) / static_cast<float>(frames);
+    stream.peer_tap.push(samples,frames,stream.smoothed_gain,increment);
     stream.meter.observe_ramped(samples, frames, kChannels, stream.smoothed_gain, increment);
     std::size_t written = frames;
     const auto app_mask = state_.apps[stream.channel_index].output_mask.load(std::memory_order_acquire);
@@ -51,7 +52,7 @@ void Processor::process_playback(PlaybackStream& stream, const float* samples, s
         const auto current_app_mask = state_.apps[stream.channel_index].output_mask.load(std::memory_order_acquire);
         const auto current_stream_mask = stream.output_mask.load(std::memory_order_acquire);
         if (((current_app_mask | current_stream_mask) & (1U << output_index)) == 0) continue;
-        if (output.linked.load(std::memory_order_acquire)) {
+        if (output.linked.load(std::memory_order_acquire) || output.peer_tap.enabled.load()) {
             if ((current_app_mask & (1U << output_index)) != 0) {
                 written = std::min(written, stream.audio[output_index].write_with_gain_ramp(
                     samples, frames, stream.smoothed_gain, increment));
@@ -78,6 +79,7 @@ void Processor::process_capture(CaptureChannel& capture_channel, const float* sa
         ? 0.0F : capture_channel.target_gain.load(std::memory_order_relaxed);
     const float increment = frames == 0 ? 0.0F
         : (target - capture_channel.smoothed_gain) / static_cast<float>(frames);
+    capture_channel.peer_tap.push(samples,frames,capture_channel.smoothed_gain,increment);
     capture_channel.meter.observe_ramped(samples, frames, kChannels,
         capture_channel.smoothed_gain, increment);
     const auto mask = capture_channel.output_mask.load(std::memory_order_acquire);
@@ -89,7 +91,7 @@ void Processor::process_capture(CaptureChannel& capture_channel, const float* sa
         if (!output_guard) continue;
         if (output.input_generation.load(std::memory_order_acquire) == output_generations[output_index] &&
             (capture_channel.output_mask.load(std::memory_order_acquire) & (1U << output_index)) != 0 &&
-            output.linked.load(std::memory_order_acquire)) {
+            (output.linked.load(std::memory_order_acquire) || output.peer_tap.enabled.load())) {
             const auto written = capture_channel.audio[output_index].write_with_gain_ramp(
                 samples, frames, capture_channel.smoothed_gain, increment);
             dropped_frames += frames - written;
@@ -224,6 +226,7 @@ void Processor::process_output(std::size_t output_index, float* samples, std::si
         dsp::apply_fade(samples, frames, kChannels, output.shutdown_fade_gain,
                         output.shutdown_fade_frames_remaining, kShutdownFadeFrames);
     }
+    output.peer_tap.push(samples,frames,1.0F,0.0F);
     output.meter.observe(samples, frames * kChannels);
     state_.latest_input_ring_frames[output_index].store(latest_ring_frames, std::memory_order_relaxed);
     if (playback_underrun_frames != 0) {

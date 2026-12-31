@@ -17,7 +17,7 @@ This repository is an early prototype. Shatter groups PipeWire playback streams 
 
 ## Build
 
-The Linux build requires CMake, a C++20 compiler, pkg-config, and both PipeWire and PulseAudio development headers. On Fedora, install the headers with `sudo dnf install pipewire-devel pulseaudio-libs-devel`.
+The Linux build requires CMake, a C++20 compiler, pkg-config, and PipeWire, PulseAudio and OpenSSL 3 development headers. On Fedora, install the headers with `sudo dnf install pipewire-devel pulseaudio-libs-devel openssl-devel`.
 
 ```sh
 cmake -S . -B build
@@ -36,7 +36,7 @@ cmake -S . -B build -DBUILD_TESTING=OFF -DSHATTER_PLATFORM=WINDOWS `
 cmake --build build --config Release
 ```
 
-Linux release archives require both client runtime libraries (`libpipewire-0.3` and `libpulse`) and a supported running audio server for audio functionality. There is no `SHATTER_AUDIO_BACKEND` build selection.
+Linux release archives require the client runtime libraries (`libpipewire-0.3` and `libpulse`), OpenSSL libcrypto and a supported running audio server for audio functionality. There is no `SHATTER_AUDIO_BACKEND` build selection.
 
 If CMake reports a missing include directory under a deleted temporary SDK, reconfigure with the same command. Shatter refreshes cached PipeWire and PulseAudio discovery when those paths disappear.
 
@@ -145,6 +145,9 @@ Run `shatter` in a terminal to open the live mixer. Press **S** to start the eng
 | --- | --- |
 | 1–4 or Tab | Switch between Mixer, Inputs, Outputs and Health |
 | 5 (Linux) | Open Bluetooth playback settings |
+| 6 (Linux) | Manage incoming, outgoing and peer device links |
+| L (Linux) | Browse senders in Inputs or start a send in Outputs |
+| P (Linux) | Pair with another console from either I/O tab |
 | Up / Down or J / K | Select a channel or scroll |
 | Page Up / Page Down, Home / End | Move through long lists |
 | Left / Right or − / + | Adjust the selected fader by 1 dB |
@@ -169,6 +172,83 @@ A checked row is a direct route. A stream marked `via` also plays through its pa
 The peak bar in Mixer and wide `shatter meters` tables has a fixed **−18 dBFS** target. The vertical line stays visible in silence. Filled cells use `%` up to the target and `#` above it. Dots show unused range. The marker is a staging reference, and the numeric peak turns red at 0 dBFS in Mixer. Channel meters show the signal before the per-output send level. Check the output meter for the combined result.
 
 The Mixer reads the latest 100 ms peak and RMS windows from the PipeWire engine. Gain is in dB and levels are in dBFS. Narrow windows hide the level bar and RMS column first. The other views refresh twice per second. The PulseAudio and WASAPI prototypes support inspection through Inputs, Outputs and Health.
+
+## Device links
+
+Open **2 Inputs** and press **L** to receive audio, or open **3 Outputs** and press **L** to share audio. Press **P** on either tab to pair with another console, then choose which channels to share.
+
+- In **Inputs**, select a device link and press **Enter** to edit its sends and levels.
+- In **Outputs**, select a device link and press **Enter** to see which playback mixes feed it. Press **Space** to connect or disconnect a mix. If the list is empty, press **N** to create a named playback mix. Adjust volume on that mix. The default speakers and virtual microphones remain separate.
+
+The TUI marks incoming playback with cyan `[PLAY]` and outgoing destinations with amber `[SEND]`. Magenta `[P2P IN]` marks a channel shared by a console peer and `[P2P OUT]` marks one you share with it. The Links tab lists the session itself as `[P2P]`.
+
+Use **6 Links** to check pairing codes, connection status or stop a session. The Linux console requires the PipeWire VBAN send and receive modules. Give each channel a unique name of 1–15 ASCII letters, digits, underscores or hyphens without a leading hyphen.
+
+| Key | Action |
+| --- | --- |
+| **O** | Start sharing a named channel. Assign a named playback mix to its VBAN destination in Outputs. |
+| **P** | Pair with another console. Only the initiating console generates the code. |
+| **Enter** | Choose the channels shared with the selected console peer. |
+| **I** | Browse broadcasts. Use ↑/↓ and Enter to choose a channel, then enter the sender’s eight digits, including any leading zeros. |
+| **X** | Stop a link by name. Stop an expired link before trying again. |
+
+**Optional encryption** is off by default. When starting a send or peer link, press **Tab** in the channel name prompt to toggle encryption. The sender or initiating peer sets the mode for the whole session. Receivers see **AES** in the browser and **Encrypted link** before entering the code. An encrypted peer uses separate keys in each direction. Changing modes requires a new invitation.
+
+A broadcast closes after one subscriber pairs, two minutes pass or five distinct invalid requests arrive. The sender displays a code while the invitation is open. Check **Paired** on both devices. A receiver gets a playback channel in Mixer and Inputs.
+
+### Share channels with another console
+
+Pairing two consoles shares nothing by itself. The sharing screen opens after you start or join a peer link and shows the code until the other console pairs. Reopen it from **6 Links** with **Enter**. Each console chooses its own shared channels, up to eight per peer, from its apps, playback streams, capture devices and outputs.
+
+Select one of your channels and press **Space** to step through its access:
+
+| Access | What the peer can do |
+| --- | --- |
+| **Private** | Nothing. The channel name is not sent. This is the default. |
+| **Listen** | Hear the channel and route it on its own console. |
+| **Edit** | Also change the gain and mute of your channel, for everyone who hears it. |
+
+Channels the peer shares are listed first, marked `[P2P IN]`. They also appear in Mixer and Inputs as `Peer / Channel`, unrouted until you send them somewhere. On a channel with **Edit** access, use **+/−** and **M** in the sharing screen to change the owner's gain and mute. The fader in your own Mixer only affects what you hear. Access can be changed or withdrawn at any time and ends with the session.
+
+Imported channels are never offered back to a peer directly. **Keep them out of an output you share with that peer** to avoid feedback.
+
+### Console commands
+
+On the initiator, run `shatter link peer Bridge` to pair two consoles or `shatter link send Bridge` for one-way audio. Append `--encrypt` to either command for encrypted audio, for example `shatter link peer Bridge --encrypt`. On the receiving console run `shatter link browse`, then `shatter link receive <offer>` using the full `Name@…` identifier from the list. The identifier uses `@E` for an encrypted send, `@R` for an encrypted peer, `@S` for a plain send and `@Q` for a plain peer. Check the mode and the last six characters of the ID against the sender before entering the code. Use the TUI for masked code entry.
+
+Once two consoles are paired, list the channels on either one and share by the source shown in the second column. The peer's channels have a token instead, which `link edit` accepts if access is `edit`.
+
+```sh
+shatter link channels Bridge
+shatter link share Bridge app:app-85c201796cb49530 edit
+shatter link edit Bridge 3.4 down
+```
+
+For a one-way send, check `shatter link list` on the sending console for **Destination ready** and **Paired**. To send a browser to Bridge, replace Browser with the app name from `shatter list in`.
+
+```sh
+shatter make out ToDesk
+shatter assign output ToDesk vban.Bridge
+shatter assign app Browser ToDesk
+```
+
+Stop with `shatter link stop Bridge`. Shows retain levels and assignments by channel name. Check these before reusing a name. Each new session requires pairing. A console supports 16 links.
+
+### Network and privacy
+
+Discovery uses IPv4 broadcast UDP 46980. Pairing and media use dynamic unicast UDP ports. Both devices need local network access on the same broadcast domain with client isolation disabled. No mixer control service is exposed. Only the announcement is broadcast. Raw VBAN clients cannot subscribe.
+
+Use a trusted private network. Plain mode authenticates audio without hiding it. A captured plain exchange permits offline guessing of the short code. Encrypted mode uses ephemeral P-256 key agreement and AES-256-GCM for each audio packet. It never falls back to plain mode. Both ends need a version that supports encryption. Discovery names, mode, timing and device addresses remain visible. The pairing protocol has not been independently audited. Receivers check the registered address, port, packet authentication tag and counter. Linux and Windows also check the observed LAN MAC at pairing and periodically during playback. Mobile companions use endpoint and session checks without the hardware address. A changed address or lost heartbeat requires a new session.
+
+### Phone or PC companion
+
+Start sharing on the device whose playback you want. Browse on the receiving device and enter the displayed code. On Android or iOS, enable **Encrypt outgoing audio** before sharing to encrypt the outgoing stream. Save the channel settings on iOS before starting ReplayKit. For simultaneous phone audio and a return mix, pair two separate channels, one initiated on each device.
+
+- **Android 10+** — Run `sh companions/android/build-debug.sh` with Linux, JDK 17+, Android SDK platform 35, build tools 36.0.0 and NDK 27.1.12297006. The script uses `ANDROID_HOME` or `~/Android/Sdk` and builds `build/android/ShatterLink-debug.apk` for arm64 and x86_64. Choose **Send**, **Listen**, or **Both**. In Listen or Both, tap **Scan local network**, select a channel by its name and short ID, and enter the sender’s eight digits. In Send or Both, name your outgoing channel and tap the start button. The session view displays the code for the receiving console. Approve playback capture through Android's projection prompt. Only eligible playback is captured. The companion excludes its own playback and never selects a microphone. Stop from the app or foreground notification.
+- **Windows** — Build Shatter on Windows 10 or later. Run `shatter link send Phone` to share default WASAPI playback. To listen, use `shatter link browse` and `shatter link receive <offer>`. Stop with **Ctrl+C**. Loopback includes playback on the default device.
+- **iOS** — Run `xcodegen generate` in `companions/ios` on a Mac. Set a unique project-wide `SHATTER_ID` and sign both targets with the same team, App Group `group.$(SHATTER_ID)` and Apple multicast networking entitlement. Save the channel name and grant local network access. Use the system broadcast picker for ReplayKit app audio. Return to the app to view the code. For playback, browse broadcasts, select a sender, type its code and tap Listen. Video and microphone buffers are ignored. Apps may restrict capture.
+
+For a local check on a broadcast-capable LAN, run `ctest --test-dir build -R device_link_loopback --output-on-failure` from a testing build. It shares synthetic playback with a paired test console, checks the meter of the channel it shares back, and checks that gain requests only apply once editing is allowed. It requires permission to bind local sockets.
 
 ## Commands and routing
 

@@ -11,6 +11,12 @@
 namespace shatter::mixer {
 using namespace presentation;
 namespace {
+std::string link_kind(const AppChannel& app)
+{
+    if (!app.identity.starts_with("device-link:")) return {};
+    return app.link_peer ? "peer link" : "device link";
+}
+
 template<class T>
 auto records(std::span<T* const> slots)
 {
@@ -293,12 +299,17 @@ RoutingSnapshot ChannelControls::routing_snapshot_locked() const
         nodes.push_back(std::move(node));
     };
     const auto apps = state_.allocated_channels.load();
-    for (std::size_t i = 0; i < apps; ++i)
+    for (std::size_t i = 0; i < apps; ++i) {
         input("app", state_.apps[i], state_.apps[i].id);
+        if (auto kind = link_kind(state_.apps[i]); !kind.empty()) nodes.back().kind = kind;
+    }
     for (std::size_t i = 0; i < state_.allocated_streams.load(); ++i) {
         const auto& stream = *state_.streams[i];
-        if (stream.in_use && stream.active.load() && stream.channel_index < apps)
-            input("stream", stream, stream.selector_id, state_.apps[stream.channel_index].id);
+        if (stream.in_use && stream.active.load() && stream.channel_index < apps) {
+            const auto& app = state_.apps[stream.channel_index];
+            input("stream", stream, stream.selector_id, app.id);
+            if (auto kind = link_kind(app); !kind.empty()) nodes.back().kind = kind;
+        }
     }
     for (const auto& channel : records(state_.captures))
         if (channel.in_use) input("capture", channel, channel.selector_id);
@@ -349,12 +360,15 @@ std::vector<ChannelSnapshot> ChannelControls::channel_snapshot(std::string_view 
             append("app", channel, channel.id,
                 {peak, static_cast<float>(std::sqrt(square_sum))});
         }
+        rows.back().link_kind = link_kind(channel);
     }
     for (std::size_t stream_index = 0; stream_index < stream_count; ++stream_index) {
         const auto& stream = (*state_.streams[stream_index]);
         if (!stream.active.load(std::memory_order_relaxed) || !stream.in_use ||
             !matches({stream.selector_id, stream.name})) continue;
         append("stream", stream, stream.selector_id, stream.meter.reading());
+        if (stream.channel_index < channel_count)
+            rows.back().link_kind = link_kind(state_.apps[stream.channel_index]);
     }
     for (const auto& channel : records(state_.captures)) {
         if (!channel.in_use || !matches({"capture", channel.name, channel.selector_id})) continue;

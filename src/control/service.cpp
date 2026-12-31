@@ -1,4 +1,5 @@
 #include "control/service.hpp"
+#include "control/device_link.hpp"
 #include "control/backend_watcher.hpp"
 #include "backend/selection.hpp"
 #include "mixer/control.hpp"
@@ -105,6 +106,14 @@ int run_service()
                     if (!startup_show_loaded && !default_config_error.empty())
                         reply += "Startup show error: " + default_config_error + "\n";
                 }
+            } else if (input.starts_with("LINK ")) {
+                mixer::DeviceLink link;
+                std::string result;
+                if (!parse_link(input.substr(5), link, result) || !audio_engine.device_link(link, result))
+                    reply = "ERR " + result + "\n";
+                else
+                    reply = ((link.action == mixer::DeviceLink::Action::list || link.action == mixer::DeviceLink::Action::browse || link.action == mixer::DeviceLink::Action::channels) ? "" : "OK ") + result;
+                if (!reply.ends_with('\n')) reply += '\n';
             } else if (input.starts_with("SEND-INC ") || input.starts_with("SEND-RESET ")) {
                 std::istringstream parsed{std::string(input)};
                 std::string action, scope, source, output, extra, error;
@@ -138,6 +147,11 @@ int run_service()
                     frame << channel.scope << ' ' << std::quoted(channel.id) << ' '
                           << std::quoted(channel.name) << ' ' << channel.gain << ' ' << channel.muted
                           << ' ' << channel.level.peak << ' ' << channel.level.rms << '\n';
+                // Append optional role metadata after the counted rows so older
+                // TUI clients can still read the original mixer snapshot.
+                for (std::size_t i = 0; i < channels.size(); ++i)
+                    if (!channels[i].link_kind.empty())
+                        frame << "LINK " << i << ' ' << std::quoted(channels[i].link_kind) << '\n';
                 reply = frame.str();
             } else if (input == "HEALTH") {
                 reply = audio_engine.health_status();

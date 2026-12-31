@@ -203,11 +203,25 @@ void PipeWireBackend::on_global(void* data, std::uint32_t id, std::uint32_t,
     if (const char* app_id = spa_dict_lookup(props, PW_KEY_APP_ID)) node.application_id = app_id;
     if (const char* binary = spa_dict_lookup(props, PW_KEY_APP_PROCESS_BINARY)) node.process_binary = binary;
 
+    // Registry announcements may omit application.id or inherit our client
+    // name. Resolve the module's node name against the active send first.
+    if (media_class_view == "Stream/Input/Audio") {
+        for (const auto& [key, session] : backend.device_links_) {
+            if (session.link.action == mixer::DeviceLink::Action::receive) continue;
+            if (node.name != "vban." + key && node.application_id != "org.shatter.send." + key) continue;
+            node.link_peer = session.link.action == mixer::DeviceLink::Action::peer;
+            node.application = "DeviceLink";
+            node.name = "vban." + key;
+            node.application_id = "org.shatter.send." + key;
+            break;
+        }
+    }
     if (media_class_view == "Stream/Input/Audio" &&
         (node.application == "Shatter" || node.name == "shatter.capture.input")) return;
 
     if (media_class_view == "Stream/Output/Audio") {
-        if (node.name == kSpeakerStreamName || node.application == "Shatter") {
+        if (node.name == kSpeakerStreamName || (node.application == "Shatter" &&
+            mixer::device_link_key(node.application_id,node.name).empty())) {
             return;
         }
         backend.handle_playback_node(id, std::move(node));

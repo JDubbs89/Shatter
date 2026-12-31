@@ -1,0 +1,10 @@
+<resources>
+    <style name="Shatter" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#0D121B</item>
+        <item name="android:colorAccent">#60E4DC</item>
+        <item name="android:statusBarColor">#0D121B</item>
+        <item name="android:navigationBarColor">#0D121B</item>
+        <item name="android:fontFamily">sans-serif</item>
+        <item name="android:windowLightStatusBar">false</item>
+    </style>
+</resources>

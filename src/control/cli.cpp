@@ -1,4 +1,8 @@
 #include "control/cli.hpp"
+#include "control/device_link.hpp"
+#ifdef _WIN32
+#include "../../companions/windows/link.hpp"
+#endif
 #include "control/tui.hpp"
 #include "control/service.hpp"
 #include "control/platform/service.hpp"
@@ -27,6 +31,17 @@ constexpr std::string_view kUsage =
     "       shatter restart\n"
     "       shatter status [engine]\n"
     "       shatter health\n"
+    "       shatter link browse\n"
+    "       shatter link receive <offer>\n"
+    "       shatter link send <name> [--encrypt]\n"
+#ifndef _WIN32
+    "       shatter link peer <name> [--encrypt]\n"
+    "       shatter link channels <peer>\n"
+    "       shatter link share <peer> <source> <off|route|edit>\n"
+    "       shatter link edit <peer> <token> <up|down|mute|unmute>\n"
+    "       shatter link list\n"
+    "       shatter link stop <name>\n"
+#endif
     "       shatter stop [engine|profile]\n"
     "       shatter list <in|out|all>\n"
     "       shatter meters [channel-selector]\n"
@@ -302,6 +317,42 @@ int run_cli(int argc, char** argv)
     }
 
     try {
+        if (arg(1) == "link") {
+            std::string command;
+            for (int i = 2; i < argc; ++i) {
+                if (arg(i).find_first_of(" \t\r\n") != std::string_view::npos || arg(i).empty()) {
+                    std::cerr << "Link arguments must be single words.\n";
+                    return 1;
+                }
+                if (i > 2) command += ' ';
+                command += arg(i);
+            }
+            if (argc == 4 && arg(2) == "receive" && shatter::link::valid_offer(std::string(arg(3)))) {
+                std::cerr << (shatter::link::encrypted_offer(std::string(arg(3))) ? "Encrypted" : "Unencrypted")
+                          << " link. Eight-digit code: ";
+                std::string code;
+                if (!std::getline(std::cin, code) || !shatter::link::valid_code(code)) return 1;
+                command += " " + code;
+            } else if (arg(2) == "receive") {
+                std::cerr << "Use shatter link receive <offer> from shatter link browse.\n";
+                return 1;
+            }
+            mixer::DeviceLink link;
+            std::string error;
+            if (!parse_link(command, link, error) || command.size() > 128) {
+                std::cerr << error << '\n';
+                return 1;
+            }
+#ifdef _WIN32
+            return shatter::link::run_windows_link(link);
+#else
+            if (link.action == mixer::DeviceLink::Action::browse) {
+                request("LINK browse");
+                std::this_thread::sleep_for(std::chrono::milliseconds(950));
+            }
+            return print_reply("LINK " + command);
+#endif
+        }
         if (argc == 3 && std::string_view(argv[1]) == "--set-default-show") {
             shatter::mixer::state::Store store;
             std::string error;

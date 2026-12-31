@@ -7,6 +7,14 @@
 #include <sstream>
 
 namespace shatter::control {
+
+std::string link_badge(std::string_view kind, std::string_view scope)
+{
+    if (kind == "peer link") return scope == "device" ? "[P2P OUT]" : "[P2P IN]";
+    if (kind == "device link") return scope == "device" ? "[SEND]" : "[PLAY]";
+    return {};
+}
+
 namespace {
 using mixer::RouteNode;
 using mixer::RoutingSnapshot;
@@ -61,13 +69,32 @@ std::string toggle(const RouteNode& source, const RouteNode& target)
     return cmd.str();
 }
 
+std::string type_label(const RouteNode& node)
+{
+    const auto badge = link_badge(node.kind,node.scope);
+    if (badge.empty()) return node.kind;
+    return node.scope == "stream" ? badge + " stream" : badge;
+}
+
 RouteItem summary(const RoutingSnapshot& nodes, const RouteNode& node)
 {
     std::string sends;
+    if (node.scope == "device") {
+        for (const auto& mix : nodes) {
+            if (mix.scope != "output" || mix.kind != "playback" || !feeds(mix,node.id)) continue;
+            if (!sends.empty()) sends += ", ";
+            sends += mix.name;
+        }
+        if (sends.empty()) sends = "No playback mix";
+        return {node.scope, node.id, node.name, type_label(node) + "   " + node.name + "  <-  " + sends,
+                "Enter to select playback mixes", {}};
+    }
     for (const auto& id : node.targets) {
         const auto* to = find(nodes, node.scope == "output" ? "device" : "output", id);
         if (!to) continue;
         if (!sends.empty()) sends += ", ";
+        const auto badge = link_badge(to->kind,to->scope);
+        if (!badge.empty()) sends += badge + " ";
         sends += to->name;
         if (to->kind == "offline") sends += " (reconnecting)";
     }
@@ -77,13 +104,14 @@ RouteItem summary(const RoutingSnapshot& nodes, const RouteNode& node)
     }
     if (node.kind == "virtual mic") sends = "Select in recording app";
     if (sends.empty()) sends = "Not routed";
-    return {node.scope, node.id, node.name, node.kind + "   " + node.name + "  ->  " + sends,
+    return {node.scope, node.id, node.name, type_label(node) + "   " + node.name + "  ->  " + sends,
             node.id + "   " + sends, {}};
 }
 
 RouteItem choice(const RoutingSnapshot& nodes, const RouteNode& focus, const RouteNode& other)
 {
-    const bool reverse = focus.scope == "output" && other.scope != "device";
+    const bool reverse = focus.scope == "device" ||
+                         (focus.scope == "output" && other.scope != "device");
     const auto& from = reverse ? other : focus;
     const auto& to = reverse ? focus : other;
     const bool on = feeds(from, to.id);
@@ -98,7 +126,7 @@ RouteItem choice(const RoutingSnapshot& nodes, const RouteNode& focus, const Rou
             note = "via " + parent->name + (on ? " + direct" : " (direct off)");
     }
     if (command.empty()) mark = "[-] ";
-    const auto label = mark + (reverse ? "From " : "To ") + other.kind + "   " + other.name;
+    const auto label = mark + (reverse ? "From " : "To ") + type_label(other) + "   " + other.name;
     RouteItem item{other.scope, other.id, other.name, label + (note.empty() ? "" : "   " + note),
             (note.empty() ? "" : note + "   ") + other.id, command};
     if (on && !from.send_db.empty()) {
@@ -139,12 +167,19 @@ bool RoutePanel::update(const std::string& reply, int tab)
     std::vector<RouteItem> fresh;
     if (!focus) {
         title = tab == 1 ? "Input channels   ->   Outputs" : "Outputs   ->   Playback sinks";
-        for (const auto& n : nodes)
-            if (n.scope != "device" && (n.scope == "output") == (tab == 2))
-                fresh.push_back(summary(nodes, n));
+        for (const auto& n : nodes) {
+            const bool output = n.scope == "output" || (n.scope == "device" && !link_badge(n.kind,n.scope).empty());
+            const bool input = n.scope != "output" && n.scope != "device";
+            if (tab == 2 ? output : input) fresh.push_back(summary(nodes, n));
+        }
     } else {
-        title = "Routes  /  " + focus->name;
-        if (focus->scope != "output") {
+        const auto badge = link_badge(focus->kind,focus->scope);
+        title = "Routes  /  " + (badge.empty() ? "" : badge + " ") + focus->name;
+        if (focus->scope == "device") {
+            for (const auto& n : nodes)
+                if (n.scope == "output" && n.kind == "playback")
+                    fresh.push_back(choice(nodes, *focus, n));
+        } else if (focus->scope != "output") {
             for (const auto& n : nodes)
                 if (n.scope == "output") fresh.push_back(choice(nodes, *focus, n));
         } else {

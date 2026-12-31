@@ -13,10 +13,11 @@ mixer::RoutingSnapshot PipeWireBackend::routing_snapshot()
     mixer::RoutingSnapshot devices;
     for (const auto& [id, node] : nodes_) {
         if (!is_output_destination(node) || node.application == "Shatter") continue;
-        const bool app = node.media_class == "Stream/Input/Audio";
+        const bool app = node.media_class == "Stream/Input/Audio" && !node.link_destination();
         const auto prefix = app && !node.application.empty() ? node.application + " / " : "";
-        devices.push_back({"device", output_destination_selector(node), prefix + output_destination_name(node),
-                           app ? "app input" : "device", {}, {}});
+        const auto name = node.link_destination() ? node.name.substr(5) : prefix + output_destination_name(node);
+        devices.push_back({"device", output_destination_selector(node), name,
+                           node.link_destination() ? (node.link_peer ? "peer link" : "device link") : app ? "app input" : "device", {}, {}});
     }
     for (auto& row : rows) {
         if (row.scope != "output") continue;
@@ -55,7 +56,7 @@ bool PipeWireBackend::enumerate_endpoints(std::vector<Endpoint>& endpoints, std:
         if (node.application == "Shatter") continue;
         Endpoint endpoint;
         endpoint.name = node.description.empty() ? node.name : node.description;
-        if (node.media_class == "Audio/Sink") {
+        if (node.media_class == "Audio/Sink" || node.link_destination()) {
             endpoint.kind = EndpointKind::playback_device;
             endpoint.id = output_destination_selector(node);
             endpoint.identity = output_destination_identity(node);

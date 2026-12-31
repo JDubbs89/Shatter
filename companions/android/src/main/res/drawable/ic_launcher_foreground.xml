@@ -1,0 +1,8 @@
+<!-- A waveform split along a fracture: cyan plays, amber sends. Kept inside the 66dp safe zone. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+    <path android:strokeColor="#60E4DC" android:strokeWidth="6" android:strokeLineCap="round"
+        android:pathData="M34,44 V56 M44,35 V52.5 M54,29 V49 M64,35 V45.5 M74,40 V42"/>
+    <path android:strokeColor="#FFBD69" android:strokeWidth="6" android:strokeLineCap="round"
+        android:pathData="M34,66 V68 M44,62.5 V73 M54,59 V79 M64,55.5 V73 M74,52 V64"/>
+</vector>

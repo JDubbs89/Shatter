@@ -2,6 +2,15 @@
 
 #include "backend/iaudio_backend.hpp"
 #include "mixer/processor.hpp"
+#include "mixer/device_link.hpp"
+#include <pipewire/impl-module.h>
+#include <map>
+#include <memory>
+namespace shatter::link {
+class Socket;
+template<class Datagram> class AudioEndpoint;
+template<class Datagram> struct BroadcastBrowser;
+}
 #include "mixer/channel_controls.hpp"
 #include "mixer/audio_engine.hpp"
 #include "mixer/health.hpp"
@@ -80,6 +89,7 @@ public:
     void observe_output_timing(OutputChannel& output, const OutputBuffer& buffer,
                                RuntimeProfiler::Scope& profile) noexcept;
 
+    bool device_link(const mixer::DeviceLink& link, std::string& result);
     mixer::RoutingSnapshot routing_snapshot();
     bool enumerate_endpoints(std::vector<Endpoint>& endpoints, std::string& error) const override;
     static std::string unsupported_operation() { return "PipeWire audio is unavailable"; }
@@ -167,6 +177,11 @@ private:
         std::string application;
         std::string application_id;
         std::string process_binary;
+        bool link_peer = false;
+        bool link_destination() const {
+            return media_class == "Stream/Input/Audio" && name.starts_with("vban.") &&
+                application_id.starts_with("org.shatter.send.");
+        }
         std::string identity;
         std::string device_identity;
         std::string legacy_device_identity;
@@ -251,6 +266,27 @@ private:
     void cleanup();
 
     pw_main_loop* main_loop_ = nullptr;
+    struct LinkModule {
+        pw_impl_module* module = nullptr;
+        spa_hook listener{};
+        ~LinkModule() { if (module) pw_impl_module_destroy(module); }
+        bool load(pw_context* context, const mixer::DeviceLink& link, int port, std::string& error);
+    };
+    struct PeerState;
+    spa_source* peer_timer_ = nullptr;
+    void pump_peers();
+    bool peer_command(const mixer::DeviceLink&,std::string&);
+    struct LinkSession {
+        std::shared_ptr<PeerState> peer;
+        mixer::DeviceLink link;
+        std::shared_ptr<link::Socket> bridge;
+        LinkModule receiver, sender;
+        std::shared_ptr<link::AudioEndpoint<link::Socket>> endpoint;
+    };
+    std::shared_ptr<link::BroadcastBrowser<link::Socket>> browser_;
+    // Stable listener addresses, accessed only on the PipeWire loop.
+    std::map<std::string, LinkSession> device_links_;
+    bool update_device_link(const mixer::DeviceLink& link, std::string& result);
     pw_context* context_ = nullptr;
     pw_core* core_ = nullptr;
     pw_registry* registry_ = nullptr;

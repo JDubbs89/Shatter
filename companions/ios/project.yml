@@ -1,0 +1,56 @@
+name: ShatterLink
+options:
+  deploymentTarget:
+    iOS: "16.0"
+settings:
+  base:
+    SHATTER_ID: org.shatter.link
+    CLANG_CXX_LANGUAGE_STANDARD: c++17
+    SWIFT_VERSION: "5.0"
+    CLANG_ENABLE_OBJC_ARC: YES
+    CODE_SIGN_ENTITLEMENTS: Link.entitlements
+    CURRENT_PROJECT_VERSION: 1
+    MARKETING_VERSION: "0.1"
+targets:
+  ShatterLink:
+    type: application
+    platform: iOS
+    sources: [App.mm, LinkCrypto.swift]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(SHATTER_ID)
+    info:
+      path: App.plist
+      properties:
+        UILaunchScreen: {}
+        UIBackgroundModes: [audio]
+        NSLocalNetworkUsageDescription: Connect to the selected Shatter audio console.
+        ShatterGroup: group.$(SHATTER_ID)
+    dependencies:
+      - target: SharePlayback
+        embed: true
+      - sdk: AVFoundation.framework
+      - sdk: ReplayKit.framework
+  SharePlayback:
+    type: app-extension
+    platform: iOS
+    sources: [Broadcast.mm, LinkCrypto.swift]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(SHATTER_ID).share
+        APPLICATION_EXTENSION_API_ONLY: YES
+    info:
+      path: Share.plist
+      properties:
+        CFBundleDisplayName: Shatter Playback
+        NSLocalNetworkUsageDescription: Share app playback with your Shatter console.
+        ShatterGroup: group.$(SHATTER_ID)
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.broadcast-services-upload
+          NSExtensionPrincipalClass: ShatterBroadcast
+          NSExtensionAttributes:
+            RPBroadcastProcessMode: RPBroadcastProcessModeSampleBuffer
+    dependencies:
+      - sdk: AVFoundation.framework
+      - sdk: CoreMedia.framework
+      - sdk: ReplayKit.framework

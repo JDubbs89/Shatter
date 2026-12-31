@@ -1,0 +1,170 @@
+#pragma once
+#include "vban.hpp"
+#include "crypto.hpp"
+#include "offer.hpp"
+#include <chrono>
+#include <set>
+
+namespace shatter::link {
+using Clock = std::chrono::steady_clock;
+using namespace std::chrono_literals;
+
+inline bool matches(const std::string& packet, const std::string& signature)
+{
+    if (packet.size() < signature.size()) return false;
+    volatile unsigned diff = 0;
+    for (size_t i = 0; i < signature.size(); ++i)
+        diff = diff | (packet[packet.size()-signature.size()+i] ^ signature[i]);
+    return diff == 0;
+}
+
+struct Pairing {
+    const bool host;
+    const std::string offer;
+    const bool duplex, encrypted;
+    std::string publicKey;
+private:
+    std::string privateKey, proofKey, sealKey, openKey;
+public:
+    std::string code;
+    std::string client, outbound, inbound;
+    Clock::time_point deadline = Clock::now() + 120s;
+    std::set<std::string> failures;
+    bool paired = false;
+    uint64_t sent = 0, received = 0;
+
+    Pairing(const std::string& nameOrOffer, const std::string& pin, bool peer = false, bool encrypt = false)
+        : host(pin.empty()), offer(host ? nameOrOffer + (encrypt ? (peer ? "@R" : "@E") : (peer ? "@Q" : "@S")) + nonce().substr(1) : nameOrOffer),
+          duplex(peer_offer(offer)), encrypted(encrypted_offer(offer)), code(host ? pairing_code() : pin),
+          client(host ? "" : nonce())
+    {
+        if (!valid_offer(offer) || !valid_code(code)) throw std::invalid_argument("Check broadcast and eight-digit code");
+        if (encrypted) {
+            auto pair = crypto(Operation::generate);
+            if (pair.size()<=65 || pair.front()!=4) throw std::runtime_error("Cannot initialize encrypted link");
+            publicKey = pair.substr(0,65);
+            privateKey = pair.substr(65);
+        } else proofKey = code;
+    }
+
+    // Bind the invitation, both ephemeral public keys and the PIN to
+    // the pairing proofs. HKDF-SHA256 extract and single-block expand.
+    bool prepare(const std::string& remote) {
+        if (!encrypted) return remote.empty();
+        if (remote == publicKey || privateKey.empty()) return false;
+        auto shared = crypto(Operation::agree,privateKey,{},remote);
+        if (shared.size()!=32) return false;
+        auto transcript = offer + (host ? publicKey + remote : remote + publicKey);
+        auto prk = tag(offer,shared);
+        proofKey = tag(prk,"SHL2 proof" + transcript + code + char(1));
+        return true;
+    }
+    size_t joinSize() const { return encrypted ? 133 : 68; }
+
+    bool expired() const { return !paired && (Clock::now() >= deadline || failures.size() >= 5); }
+    std::string beacon() const { return host && !paired && !expired() ? (encrypted ? "SHL2 " : "SHL1 ") + offer + publicKey : ""; }
+    std::string request() const {
+        if (host || paired || expired() || proofKey.empty()) return {};
+        return "JOIN" + client + publicKey + tag(proofKey, "JOIN" + offer + client);
+    }
+
+    // The caller pins the UDP endpoint on success. Re-send acknowledgments
+    // only for the original subscriber if an acknowledgment was lost.
+    std::string ack, join;
+    std::string accept(const std::string& packet)
+    {
+        if (!host || expired() || packet.size() != joinSize() || packet.compare(0,4,"JOIN")) return {};
+        if (paired) return packet == join ? ack : "";
+        auto candidate = packet.substr(4,32);
+        if (!prepare(packet.substr(36,publicKey.size())) ||
+            !matches(packet,tag(proofKey,"JOIN" + offer + candidate))) {
+            failures.insert(packet);
+            return {};
+        }
+        client = candidate;
+        join = packet;
+        ack = "ACPT" + tag(proofKey, "ACPT" + offer + client);
+        establish();
+        return ack;
+    }
+
+    bool confirm(const std::string& packet)
+    {
+        if (host || paired || expired() || proofKey.empty() || packet.size() != 36 || packet.compare(0,4,"ACPT") ||
+            !matches(packet, tag(proofKey, "ACPT" + offer + client))) return false;
+        establish();
+        return true;
+    }
+
+    // Both sides must prove possession of their directional key from
+    // the registered endpoint before the first audio packet is released.
+    uint64_t pulse_tx = 0, pulse_rx = 0;
+    std::string heartbeat() {
+        if (!paired) return {};
+        std::string body = "LIVE";
+        ++pulse_tx;
+        for (int i = 0; i < 8; ++i) body.push_back(char(pulse_tx >> (8*i)));
+        return body + tag(outbound, body);
+    }
+    bool live(const std::string& packet) {
+        if (!paired || packet.size() != 44 || packet.compare(0,4,"LIVE") ||
+            !matches(packet, tag(inbound, packet.substr(0,12)))) return false;
+        uint64_t next = 0;
+        for (int i = 0; i < 8; ++i) next |= uint64_t(uint8_t(packet[4+i])) << (8*i);
+        if (next <= pulse_rx) return false;
+        pulse_rx = next;
+        return true;
+    }
+
+    std::string wrap(const void* data, int bytes)
+    {
+        if (!pulse_rx || (!host && !duplex) || bytes < header || bytes >= int(Packet{}.size())) return {};
+        if (encrypted && sent >= 0xffffffffULL) throw std::runtime_error("Re-pair to renew encryption keys");
+        std::string body = encrypted ? "SEAL" : "DATA";
+        ++sent;
+        for (int i = 0; i < 8; ++i) body.push_back(char(sent >> (8*i)));
+        if (encrypted) {
+            auto sealed = crypto(Operation::seal,sealKey,body,std::string(static_cast<const char*>(data),bytes));
+            if (sealed.size()!=size_t(bytes+16)) throw std::runtime_error("Encryption failed");
+            return body + sealed;
+        }
+        body.append(static_cast<const char*>(data), bytes);
+        return body + tag(outbound, body);
+    }
+
+    int unwrap(const std::string& packet, Packet& audio)
+    {
+        size_t overhead = encrypted ? 28 : 44;
+        if (!pulse_rx || (host && !duplex) || packet.size() < overhead+header ||
+            packet.size() >= overhead+audio.size() || packet.compare(0,4,encrypted ? "SEAL" : "DATA")) return 0;
+        uint64_t counter = 0;
+        for (int i = 0; i < 8; ++i) counter |= uint64_t(uint8_t(packet[4+i])) << (8*i);
+        if (counter <= received) return 0;
+        const auto bytes = packet.size()-overhead;
+        if (encrypted) {
+            auto raw = crypto(Operation::open,openKey,packet.substr(0,12),packet.substr(12));
+            if (raw.size()!=bytes) return 0;
+            std::memcpy(audio.data(),raw.data(),bytes);
+        } else {
+            if (!matches(packet,tag(inbound,packet.substr(0,packet.size()-32)))) return 0;
+            std::memcpy(audio.data(),packet.data()+12,bytes);
+        }
+        received = counter;
+        return int(bytes);
+    }
+private:
+    void establish()
+    {
+        outbound = tag(proofKey, (host ? "HOST" : "SUBS") + offer + client);
+        inbound = tag(proofKey, (host ? "SUBS" : "HOST") + offer + client);
+        if (encrypted) {
+            sealKey = tag(outbound,"SHL2 AES-256-GCM");
+            openKey = tag(inbound,"SHL2 AES-256-GCM");
+        }
+        privateKey.clear();
+        proofKey.clear();
+        code.clear();
+        paired = true;
+    }
+};
+} // namespace shatter::link

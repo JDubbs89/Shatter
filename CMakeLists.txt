@@ -107,10 +107,13 @@ if(SHATTER_PLATFORM STREQUAL "LINUX")
         src/backend/pipewire/endpoints.cpp
         src/backend/pipewire/routing.cpp
         src/backend/pipewire/virtual_devices.cpp
+        src/backend/pipewire/device_links.cpp
+        src/backend/pipewire/peer_channels.cpp
         src/backend/pulseaudio/pulseaudio_backend.cpp
         src/backend/pulseaudio/pulseaudio_client.cpp
     )
-    target_link_libraries(shatter_backend PRIVATE PkgConfig::PIPEWIRE PkgConfig::PULSEAUDIO)
+    find_package(OpenSSL 3 REQUIRED)
+    target_link_libraries(shatter_backend PRIVATE OpenSSL::Crypto PkgConfig::PIPEWIRE PkgConfig::PULSEAUDIO)
 else()
     target_sources(shatter_backend PRIVATE
         src/backend/detection_windows.cpp
@@ -129,6 +132,10 @@ add_library(shatter_control STATIC
     src/control/surfaces/osc.cpp
     src/control/surfaces/midi.cpp
 )
+if(WIN32)
+    target_sources(shatter_control PRIVATE companions/windows/link.cpp)
+    target_link_libraries(shatter_control PRIVATE ws2_32 ole32 bcrypt iphlpapi)
+endif()
 target_link_libraries(shatter_control PUBLIC shatter_backend shatter_control_platform PRIVATE Threads::Threads)
 
 add_executable(shatter src/main.cpp)
@@ -215,9 +222,9 @@ if(BUILD_TESTING)
             COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/tests/unit/cli-no-audio.sh" "$<TARGET_FILE:shatter>")
     endif()
     if(SHATTER_PLATFORM STREQUAL "LINUX")
-        add_executable(pipewire_identity_test tests/unit/pipewire-identity.cpp)
+        add_executable(pipewire_identity_test tests/unit/pipewire-identity.cpp tests/unit/device-link.cpp)
         target_include_directories(pipewire_identity_test PRIVATE src)
-        target_link_libraries(pipewire_identity_test PRIVATE GTest::gtest_main PkgConfig::PIPEWIRE)
+        target_link_libraries(pipewire_identity_test PRIVATE OpenSSL::Crypto GTest::gtest_main PkgConfig::PIPEWIRE)
         add_test(NAME pipewire_identity COMMAND pipewire_identity_test)
 
         add_executable(pulseaudio_selection_test tests/unit/pulseaudio-selection.cpp)
@@ -363,6 +370,13 @@ if(BUILD_TESTING)
             COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/app-playback-routing.sh"
                 "$<TARGET_FILE:shatter>" "$<TARGET_FILE:pipewire_test_input>"
         )
+        add_executable(paired_return tests/integration/paired-return.cpp)
+        target_compile_features(paired_return PRIVATE cxx_std_20)
+        target_link_libraries(paired_return PRIVATE OpenSSL::Crypto Threads::Threads)
+        add_test(NAME device_link_loopback
+            COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/app-playback-routing.sh"
+                "$<TARGET_FILE:shatter>" "$<TARGET_FILE:pipewire_test_input>" link "$<TARGET_FILE:paired_return>")
+        set_tests_properties(device_link_loopback PROPERTIES TIMEOUT 45 RUN_SERIAL TRUE SKIP_RETURN_CODE 77)
         add_test(
             NAME microphone_capture_routing
             COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/capture-routing.sh"

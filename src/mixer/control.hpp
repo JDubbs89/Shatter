@@ -1,6 +1,7 @@
 #pragma once
 
 #include "mixer/channel_snapshot.hpp"
+#include "mixer/device_link.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -21,6 +22,7 @@ public:
 
     virtual backend::IAudioBackend& backend() noexcept = 0;
     virtual bool start(std::string& error) = 0;
+    virtual bool device_link(const DeviceLink& link, std::string& result) = 0;
     virtual void stop() = 0;
     virtual bool set_app_gain_db(std::string_view channel_id, float decibels, std::string& error) = 0;
     virtual bool set_stream_gain_db(std::string_view stream_selector, float decibels, std::string& error) = 0;

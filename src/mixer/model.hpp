@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <memory>
 
 namespace shatter::mixer {
 
@@ -32,6 +33,7 @@ struct SendLevel {
 using SendLevels = std::array<SendLevel, max_output_channels>;
 
 struct AppChannel {
+    bool link_peer = false; // Control thread metadata, independent of display aliases.
     bool allocated = false;
     std::string identity;
     std::string id;
@@ -44,7 +46,37 @@ struct AppChannel {
     std::array<meter::PeakRmsMeter, max_output_channels> meters;
 };
 
+// One producer per native stream. The control loop drains each tap once
+// and fans the samples out to the peers explicitly subscribed to that source.
+struct PeerTap {
+    std::atomic<bool> enabled{false};
+    RealtimeAccessGate gate;
+    std::unique_ptr<AudioRingBuffer> audio;
+    std::uint64_t generation = 0;
+
+    void enable(bool on) {
+        if (on == enabled.load()) return;
+        if (on) {
+            audio = std::make_unique<AudioRingBuffer>();
+            enabled.store(true);
+        } else {
+            enabled.store(false);
+            gate.close();
+            gate.wait_for_quiescence();
+            audio.reset();
+            gate.reopen();
+        }
+    }
+    void reset() { enable(false); ++generation; }
+    void push(const float* data, std::size_t frames, float gain, float increment) noexcept {
+        if (!enabled.load(std::memory_order_acquire)) return;
+        RealtimeAccessGate::Guard guard(gate);
+        if (guard && enabled.load(std::memory_order_acquire)) audio->write_with_gain_ramp(data,frames,gain,increment);
+    }
+};
+
 struct PlaybackStream {
+    PeerTap peer_tap;
     bool in_use = false;
     std::atomic<bool> active{false};
     RealtimeAccessGate process_gate;
@@ -73,6 +105,7 @@ struct PlaybackRouteState {
 };
 
 struct CaptureChannel {
+    PeerTap peer_tap;
     std::atomic<bool> in_use{false};
     std::string name;
     std::string identity;
@@ -90,6 +123,7 @@ struct CaptureChannel {
 };
 
 struct OutputChannel {
+    PeerTap peer_tap;
     std::string identity;
     bool in_use = false;
     std::atomic<bool> active{false};
