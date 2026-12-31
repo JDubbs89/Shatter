@@ -205,6 +205,9 @@ int PipeWireBackend::on_output_request(spa_loop*, bool, std::uint32_t, const voi
         std::lock_guard lock(backend.nodes_mutex_);
         request.succeeded = backend.assign_output_sink_locked(request.first, request.second,
                                                               request.assigned, request.error);
+        std::string ignored;
+        if (auto* output = backend.resolve_output_locked(request.first, ignored))
+            update_link_send_locked(*output);
         break;
     }
     case OutputRequest::Action::assign_app: {
@@ -254,7 +257,8 @@ bool PipeWireBackend::make_output_locked(std::string name, bool capture_source, 
     return make_output_at_locked(std::move(name), slot, capture_source, error);
 }
 
-bool PipeWireBackend::make_output_at_locked(std::string name, std::size_t slot, bool capture_source, std::string& error)
+bool PipeWireBackend::make_output_at_locked(std::string name, std::size_t slot, bool capture_source, std::string& error,
+                                            const std::string& target)
 {
     if (name.empty() || name.size() > 128 || name.find_first_of("\r\n") != std::string::npos ||
         name.find('\0') != std::string::npos) {
@@ -286,6 +290,7 @@ bool PipeWireBackend::make_output_at_locked(std::string name, std::size_t slot, 
         output.peer_tap.reset();
         output.in_use = true;
         output.capture_source = capture_source;
+        output.link_send = false;
         output.target_gain.store(1.0F, std::memory_order_relaxed);
         output.muted.store(false, std::memory_order_relaxed);
         output.smoothed_gain = 1.0F;
@@ -299,7 +304,7 @@ bool PipeWireBackend::make_output_at_locked(std::string name, std::size_t slot, 
         output.name = std::move(name);
         output.identity = "shatter.output." + std::to_string(index);
         lock.unlock();
-        if (!create_output_stream(output, false, error)) {
+        if (!create_output_stream(output, false, error, target)) {
             lock.lock();
             output.in_use = false;
             output.name.clear();
@@ -336,7 +341,19 @@ bool PipeWireBackend::apply_config_locked(state::Show show, std::string& error)
     }
     playback_route_state_.clear();
     for (const auto& saved : show.outputs) {
-        if (!make_output_at_locked(saved.name, saved.slot, saved.capture_source, error)) return false;
+        // PipeWire reuses node IDs, and WirePlumber's cleanup of the deleted
+        // output can erase a target set through metadata. Create it with one.
+        std::string target = "-1";
+        {
+            std::lock_guard lock(nodes_mutex_);
+            for (const auto& device : saved.devices) {
+                const auto* sink = find_destination_locked(device);
+                if (sink == nullptr) continue;
+                if (sink->media_class == "Audio/Sink") target = sink->name;
+                break;
+            }
+        }
+        if (!make_output_at_locked(saved.name, saved.slot, saved.capture_source, error, target)) return false;
     }
 
     {
@@ -361,10 +378,13 @@ bool PipeWireBackend::apply_config_locked(state::Show show, std::string& error)
             for (std::size_t i = 0; i < saved.devices.size(); ++i) {
                 output.assigned_sink_node_ids[i] = PW_ID_ANY;
                 output.assigned_sink_names[i] = saved.devices[i].name;
-                output.assigned_sink_identities[i] = saved.devices[i].identity;
+                const auto& identity = saved.devices[i].identity;
+                output.assigned_sink_identities[i] = identity.starts_with("device:device-link:") ?
+                    mixer::stable_device_identity(identity, {}) : identity;
             }
             output.target_gain.store(std::pow(10.0F, saved.gain_db / 20.0F), std::memory_order_relaxed);
             output.muted.store(saved.muted, std::memory_order_relaxed);
+            update_link_send_locked(output);
         }
         for (std::size_t index = 0; index < allocated_channels_.load(); ++index) {
             auto& app = app_channels_[index];
@@ -440,7 +460,67 @@ bool PipeWireBackend::apply_config_locked(state::Show show, std::string& error)
             }
         }
     }
+    // A show replaces every output. Keep the sends that are still open.
+    for (const auto& [name, session] : device_links_)
+        if (session.link.action == mixer::DeviceLink::Action::send) ensure_link_send(name);
     return true;
+}
+
+std::string PipeWireBackend::link_send_identity(std::string_view name)
+{
+    return "device-link:vban." + std::string(name);
+}
+
+void PipeWireBackend::update_link_send_locked(OutputChannel& output)
+{
+    const auto end = output.assigned_sink_identities.begin() + output.assigned_sink_count;
+    output.link_send = !output.capture_source &&
+        std::find(output.assigned_sink_identities.begin(), end, link_send_identity(output.name)) != end;
+}
+
+// Each device send has an output channel of the same name, so inputs can feed
+// it directly. The channel outlives the session and reattaches on the next one.
+bool PipeWireBackend::ensure_link_send(const std::string& name)
+{
+    const auto find = [&] {
+        return std::find_if(output_channels_.begin(), output_channels_.end(),
+            [&](const auto& output) { return output.in_use && output.name == name; });
+    };
+    bool missing;
+    {
+        std::lock_guard lock(nodes_mutex_);
+        missing = find() == output_channels_.end();
+    }
+    std::string error;
+    if (missing && !make_output_locked(name, false, error)) return false;
+    std::lock_guard lock(nodes_mutex_);
+    const auto output = find();
+    if (output == output_channels_.end()) return false;
+    if (output->link_send) return true;
+    // Never redirect an output that already plays somewhere else.
+    if (output == output_channels_.begin() || output->capture_source || output->assigned_sink_count != 0)
+        return false;
+    output->assigned_sink_node_ids[0] = PW_ID_ANY;
+    output->assigned_sink_names[0] = "VBAN " + name;
+    output->assigned_sink_identities[0] = link_send_identity(name);
+    output->assigned_sink_count = 1;
+    update_link_send_locked(*output);
+    restore_output_routes_locked(*output);
+    return true;
+}
+
+// The output lingers without a target, so WirePlumber leaves its last link in
+// place. Remove that link here. Links made by Shatter have their own proxies.
+void PipeWireBackend::detach_policy_target_locked(OutputChannel& output)
+{
+    if (default_metadata_ != nullptr)
+        pw_metadata_set_property(default_metadata_, output.node_id, "target.object", "Spa:String", "-1");
+    for (const auto& [id, link] : links_) {
+        if (link.output_node != output.node_id) continue;
+        if (std::none_of(managed_links_.begin(), managed_links_.end(), [&](const ManagedLink& managed) {
+                return managed.output_node == link.output_node && managed.sink_node == link.input_node;
+            })) pw_registry_destroy(registry_, id);
+    }
 }
 
 const PipeWireBackend::NodeInfo* PipeWireBackend::primary_sink_locked(const OutputChannel& output) const
@@ -456,6 +536,24 @@ const PipeWireBackend::NodeInfo* PipeWireBackend::primary_sink_locked(const Outp
         }
     }
     return nullptr;
+}
+
+// The one connected destination for a saved route, or null if none or several match.
+const PipeWireBackend::NodeInfo* PipeWireBackend::find_destination_locked(const state::DeviceBinding& saved) const
+{
+    const NodeInfo* match = nullptr;
+    for (const auto& [node_id, sink] : nodes_) {
+        (void)node_id;
+        if (!is_output_destination(sink)) continue;
+        const bool same_identity = !saved.identity.empty() &&
+            (saved.identity == sink.device_identity || saved.identity == output_destination_identity(sink) ||
+             saved.identity == sink.legacy_device_identity);
+        const bool fallback_name = saved.identity.empty() && saved.name == output_destination_name(sink);
+        if (!same_identity && !fallback_name) continue;
+        if (match != nullptr) return nullptr;
+        match = &sink;
+    }
+    return match;
 }
 
 void PipeWireBackend::restore_output_routes_locked(OutputChannel& output)
@@ -486,20 +584,7 @@ void PipeWireBackend::restore_output_routes_locked(OutputChannel& output)
 
     std::vector<bool> matched(pending.size(), false);
     for (std::size_t index = 0; index < pending.size(); ++index) {
-        NodeInfo* match = nullptr;
-        for (auto& [node_id, sink] : nodes_) {
-            (void)node_id;
-            if (!is_output_destination(sink)) continue;
-            const std::string sink_name = output_destination_name(sink);
-            const std::string identity = output_destination_identity(sink);
-            const bool same_identity = !pending[index].identity.empty() &&
-                (pending[index].identity == sink.device_identity || pending[index].identity == identity ||
-                 pending[index].identity == sink.legacy_device_identity);
-            const bool fallback_name = pending[index].identity.empty() && pending[index].name == sink_name;
-            if (!same_identity && !fallback_name) continue;
-            if (match != nullptr) { match = nullptr; break; }
-            match = &sink;
-        }
+        const NodeInfo* match = find_destination_locked(pending[index]);
         if (match == nullptr) continue;
         if (std::find(output.assigned_sink_node_ids.begin(),
                       output.assigned_sink_node_ids.begin() + output.assigned_sink_count,
@@ -637,13 +722,15 @@ bool PipeWireBackend::assign_output_sink_locked(std::string_view output_selector
             for (std::size_t i = 0; i < output->assigned_sink_count; ++i) {
                 if (output->assigned_sink_node_ids[i] != PW_ID_ANY &&
                     output->assigned_sink_node_ids[i] != sink->node_id) {
+                    // Only a playback device can be the policy-managed target.
+                    const auto other = nodes_.find(output->assigned_sink_node_ids[i]);
+                    if (other == nodes_.end() || other->second.media_class != "Audio/Sink") continue;
                     replacement_id = output->assigned_sink_node_ids[i];
                     break;
                 }
             }
             if (replacement_id == PW_ID_ANY) {
-                if (default_metadata_ != nullptr)
-                    pw_metadata_set_property(default_metadata_, output->node_id, "target.object", "Spa:String", "-1");
+                detach_policy_target_locked(*output);
             } else {
                 const auto replacement = nodes_.find(replacement_id);
                 if (replacement != nodes_.end()) {
@@ -687,7 +774,13 @@ bool PipeWireBackend::assign_output_sink_locked(std::string_view output_selector
 
     // An already attached secondary can outlive the policy-managed primary.
     // Restore the primary through WirePlumber even if its node name changed.
-    if (sink->media_class == "Audio/Sink" && !primary_sink_locked(*output)) {
+    // It cannot reliably take over ports that Shatter configured for a device
+    // send, so those outputs link stereo devices directly as well.
+    const auto sink_channels = std::count_if(ports_.begin(), ports_.end(), [&](const auto& item) {
+        return item.second.input && item.second.node_id == sink->node_id;
+    });
+    if (sink->media_class == "Audio/Sink" && !primary_sink_locked(*output) &&
+        (!output->explicit_ports || sink_channels != 2)) {
         if (placeholder_index >= output->assigned_sink_node_ids.size()) {
             error = "output channel reached its playback sink limit";
             return false;
@@ -707,23 +800,12 @@ bool PipeWireBackend::assign_output_sink_locked(std::string_view output_selector
         if (placeholder_index == output->assigned_sink_count) ++output->assigned_sink_count;
         return true;
     }
-    if (placeholder_index == 0 && output->assigned_sink_node_ids[0] == PW_ID_ANY &&
-        std::none_of(managed_links_.begin(), managed_links_.end(), [output](const ManagedLink& link) {
-            return link.output_node == output->node_id;
-        })) {
-        pw_properties* properties = pw_properties_new(PW_KEY_NODE_AUTOCONNECT, "false", nullptr);
-        if (properties == nullptr) {
-            error = "could not allocate output reconnection properties";
-            return false;
-        }
-        const int property_result = pw_stream_update_properties(output->stream, &properties->dict);
-        pw_properties_free(properties);
-        if (property_result < 0 || (default_metadata_ != nullptr &&
-            pw_metadata_set_property(default_metadata_, output->node_id, "target.object",
-                                     "Spa:String", "-1") < 0)) {
-            error = "could not prepare output for playback sink reconnection";
-            return false;
-        }
+    // Without a playback device, clear any target left from an earlier one so
+    // the policy cannot add a route of its own.
+    if (!primary_sink_locked(*output) && default_metadata_ != nullptr &&
+        pw_metadata_set_property(default_metadata_, output->node_id, "target.object", "Spa:String", "-1") < 0) {
+        error = "could not prepare output for an explicit route";
+        return false;
     }
     if (placeholder_index >= output->assigned_sink_count &&
         output->assigned_sink_count >= output->assigned_sink_node_ids.size()) {
@@ -739,12 +821,21 @@ bool PipeWireBackend::assign_output_sink_locked(std::string_view output_selector
         if (port.node_id == output->node_id && !port.input) output_ports.push_back(port);
         if (port.input) sink_ports_by_node[port.node_id].push_back(port);
     }
-    // PipeWire does not expose ports for every stream node to every client. Shatter's
-    // output format is fixed stereo, and stream output port IDs are zero-based.
     auto& sink_ports = sink_ports_by_node[sink->node_id];
-    if (output_ports.empty() && sink_ports.size() == 2) {
-        output_ports.push_back({output->node_id, 0, "output_FL", false});
-        output_ports.push_back({output->node_id, 1, "output_FR", false});
+    if (output_ports.empty()) {
+        // The policy only gives a stream ports when it makes the stream's first
+        // link. Without one, configure the fixed stereo format here, once. The
+        // policy may replace the ports, and interfering then breaks its link.
+        if (!output->ports_configured && !primary_sink_locked(*output) && !configure_output_ports(*output)) {
+            error = "could not configure the output channel's ports";
+            return false;
+        }
+        // Hold the route. Each announced port retries it.
+        output->assigned_sink_node_ids[placeholder_index] = PW_ID_ANY;
+        output->assigned_sink_names[placeholder_index] = output_destination_name(*sink);
+        output->assigned_sink_identities[placeholder_index] = identity;
+        if (placeholder_index == output->assigned_sink_count) ++output->assigned_sink_count;
+        return true;
     }
     const auto order_ports = [](const PortInfo& left, const PortInfo& right) {
         return left.port_id < right.port_id;

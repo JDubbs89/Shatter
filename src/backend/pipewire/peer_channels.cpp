@@ -7,6 +7,7 @@
 #include <array>
 #include <cmath>
 #include <iomanip>
+#include <optional>
 #include <set>
 #include <sstream>
 
@@ -73,6 +74,12 @@ struct PipeWireBackend::PeerState {
 };
 
 namespace {
+// Capture and output selectors end in a generation that changes every session.
+std::string stable_source(const std::string& key)
+{
+    return key.starts_with("app:") ? key : key.substr(0,key.rfind('.'));
+}
+
 // Reuse one local channel each time a peer shares the same name, so its fader
 // survives a new session and re-pairing does not consume more channels.
 template<class Inputs>
@@ -86,38 +93,39 @@ std::string import_key(const std::string& peer, const std::string& channel, cons
 }
 }
 
+bool PipeWireBackend::start_peer(const mixer::DeviceLink& cmd,
+    std::shared_ptr<link::AudioEndpoint<link::Socket>> endpoint, std::string& result)
+{
+    auto state = std::make_shared<PeerState>();
+    auto loop = pw_main_loop_get_loop(main_loop_);
+    if (!peer_timer_) {
+        peer_timer_ = pw_loop_add_timer(loop,[](void* data,uint64_t) {
+            auto& backend = *static_cast<PipeWireBackend*>(data);
+            try { backend.pump_peers(); }
+            catch (...) {
+                // Fail closed if a worker cannot service a share.
+                std::erase_if(backend.device_links_,[](auto& item){return bool(item.second.peer);});
+            }
+        },this);
+        timespec interval{0,5000000};
+        if (!peer_timer_ || pw_loop_update_timer(loop,peer_timer_,&interval,&interval,false)<0) {
+            if (peer_timer_) pw_loop_destroy_source(loop,peer_timer_);
+            peer_timer_ = nullptr;
+            result = "Cannot schedule peer audio";
+            return false;
+        }
+    }
+    auto& session = device_links_[cmd.name];
+    session.bridge = std::make_shared<link::Socket>(false,true);
+    session.link.action = Action::peer;
+    session.peer = std::move(state);
+    session.endpoint = std::move(endpoint);
+    result = session.endpoint->state();
+    return true;
+}
+
 bool PipeWireBackend::peer_command(const mixer::DeviceLink& cmd, std::string& result)
 {
-    if (cmd.action==Action::peer) {
-        auto endpoint = std::make_shared<link::Endpoint>(cmd.offer.empty() ? cmd.name : cmd.offer,
-                                                        cmd.code,true,nullptr,0,cmd.encrypted);
-        auto state = std::make_shared<PeerState>();
-        auto loop = pw_main_loop_get_loop(main_loop_);
-        if (!peer_timer_) {
-            peer_timer_ = pw_loop_add_timer(loop,[](void* data,uint64_t) {
-                auto& backend = *static_cast<PipeWireBackend*>(data);
-                try { backend.pump_peers(); }
-                catch (...) {
-                    // Fail closed if a worker cannot service a share.
-                    std::erase_if(backend.device_links_,[](auto& item){return bool(item.second.peer);});
-                }
-            },this);
-            timespec interval{0,5000000};
-            if (!peer_timer_ || pw_loop_update_timer(loop,peer_timer_,&interval,&interval,false)<0) {
-                if (peer_timer_) pw_loop_destroy_source(loop,peer_timer_);
-                peer_timer_ = nullptr;
-                result = "Cannot schedule peer audio";
-                return false;
-            }
-        }
-        auto& session = device_links_[cmd.name];
-        session.bridge = std::make_shared<link::Socket>(false,true);
-        session.link.action = Action::peer;
-        session.peer = std::move(state);
-        session.endpoint = std::move(endpoint);
-        result = session.endpoint->state();
-        return true;
-    }
     auto it = device_links_.find(cmd.name);
     if (it==device_links_.end() || !it->second.peer) { result = "Unknown console peer"; return false; }
     auto& endpoint = *it->second.endpoint;
@@ -146,6 +154,14 @@ bool PipeWireBackend::peer_command(const mixer::DeviceLink& cmd, std::string& re
             return false;
         }
         if (!state.grants.set(cmd.source,cmd.access)) { result = "Up to eight channels per peer"; return false; }
+        // Streams come and go without a stable identity, so they are not kept.
+        if (auto* item = saved_links_ ? saved_links_->find(it->second.saved_id) : nullptr;
+            item && !cmd.source.starts_with("stream:")) {
+            const auto key = stable_source(cmd.source);
+            if (cmd.access=="off") item->shares.erase(key);
+            else item->shares[key] = {cmd.access, link::device_name(sources.at(cmd.source).name)};
+            saved_links_->write();
+        }
         endpoint.flush_peer();
         state.announce = {};
         result = "Access updated";
@@ -236,6 +252,25 @@ void PipeWireBackend::pump_peers()
         }
         if (!p.remote.empty() && now-p.lastMap>3s) { p.remote.clear(); p.inputs.clear(); }
         sharing |= !p.grants.sources.empty();
+    }
+
+    // Share again what this console shared before, once the same channel is here.
+    if (saved_links_ && now>=restore_shares_) {
+        restore_shares_ = now+1s;
+        std::lock_guard lock(nodes_mutex_);
+        std::optional<PeerState::Sources> all;
+        for (auto& [name,s] : device_links_) {
+            if (!s.peer || !s.endpoint->paired() || !s.endpoint->alive()) continue;
+            const auto* item = saved_links_->find(s.saved_id);
+            if (!item || item->shares.empty()) continue;
+            if (!all) all = PeerState::sources_locked(*this);
+            for (const auto& [key,source] : *all) {
+                const auto share = item->shares.find(stable_source(key));
+                if (key.starts_with("stream:") || share==item->shares.end() || s.peer->grants.sources.contains(key) ||
+                    share->second.name!=link::device_name(source.name)) continue;
+                if (s.peer->grants.set(key,share->second.access)) { s.peer->announce = {}; sharing = true; }
+            }
+        }
     }
 
     std::lock_guard lock(nodes_mutex_);

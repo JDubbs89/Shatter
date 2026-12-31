@@ -150,7 +150,7 @@ if [ "${3:-}" = link ]; then
         echo "$result" >&2
         exit 1
     fi
-    printf '%s\n' "$result" | sed -n 's/.*Code \([0-9]\{8\}\).*/\1/p' | "$4" &
+    printf '%s\n' "$result" | sed -n 's/.*Code \([0-9]\{8\}\).*/\1/p' | "$4" "$test_root/peer" &
     playback_pids="$playback_pids $!"
     wait_for_channels()
     {
@@ -189,8 +189,134 @@ if [ "${3:-}" = link ]; then
     wait_for_channels '^local app:[^ ]+ edit -1 0 "TestAppA"'
     "$binary" link share TestLink "$source" off
     wait_for_channels '^local app:[^ ]+ off -1 0 "TestAppA"'
+    # A saved peer gets the same access back.
+    "$binary" link share TestLink "$source" edit
     "$binary" link stop TestLink
     "$binary" link list | grep -F 'No device links'
+    "$4" "$test_root/peer" reopen | grep -Fx 'TestAppA edit' || { "$binary" link list >&2; exit 1; }
+    exit 0
+fi
+if [ "${3:-}" = saved ]; then
+    # Pair once with a code, then reopen from either end without one.
+    phone="$test_root/phone"
+    devices="$XDG_CONFIG_HOME/shatter/saved-devices"
+    wait_for_saved()
+    {
+        for attempt in $(seq 1 60); do
+            if "$binary" link saved | grep -Eq "^Test Phone  send Phone  Plain  $1  "; then return 0; fi
+            sleep 0.1
+        done
+        "$binary" link saved >&2
+        "$binary" link list >&2
+        echo "saved phone was never $1: $2" >&2
+        exit 1
+    }
+    "$binary" link saved | grep -F 'No saved devices'
+    result=$("$binary" link send Phone)
+    "$binary" assign app TestAppA Phone
+    printf '%s\n' "$result" | sed -n 's/.*Code \([0-9]\{8\}\).*/\1/p' | "$4" pair "$phone"
+    # The phone hung up. The console drops the session and keeps the device.
+    wait_for_saved Offline "after pairing"
+    "$binary" link list | grep -F 'No device links'
+    [ "$(stat -c %a "$devices")" = 600 ] || { echo "saved devices are readable by others" >&2; exit 1; }
+    # The phone calls. The console answers and its routing still applies.
+    "$4" call "$phone" &
+    phone_pid=$!
+    wait_for_saved Open "phone calling"
+    wait "$phone_pid" || { "$binary" link list >&2; exit 1; }
+    wait_for_saved Offline "after the phone call"
+    # The phone is online but idle. The console calls it by device name.
+    "$4" wait "$phone" &
+    phone_pid=$!
+    wait_for_saved Online "phone waiting"
+    "$binary" link open "Test Phone"
+    if "$binary" link open "Test Phone"; then echo "opened a link twice" >&2; exit 1; fi
+    wait "$phone_pid" || { "$binary" link list >&2; exit 1; }
+    # A forgotten phone can no longer open the link.
+    "$binary" link forget Phone
+    if grep -q '^D ' "$devices"; then echo "forgotten device is still stored" >&2; exit 1; fi
+    if timeout 3 "$4" call "$phone"; then echo "forgotten device connected" >&2; exit 1; fi
+    "$binary" link list | grep -F 'No device links'
+    exit 0
+fi
+if [ "${3:-}" = send ]; then
+    # An output's own links, as "port target" pairs.
+    links_of()
+    {
+        pw-link -l | awk -v node="$1:" '/^[^[:space:]]/ { port=$1 } $1 == "|->" && index(port, node) == 1 { print port, $2 }'
+    }
+    wait_for_audio()
+    {
+        for attempt in $(seq 1 80); do
+            if [ "$(links_of "$1" | grep -c ' vban.Phone:send_')" -eq 2 ] &&
+               "$binary" meters "$1" | awk -F'|' '/^output/ && $3+0 > -60 { ok=1 } END { exit !ok }'; then return 0; fi
+            sleep 0.1
+        done
+        "$binary" list out >&2
+        "$binary" meters >&2
+        pw-link -l >&2
+        echo "$1 never carried audio to the device send: $2" >&2
+        exit 1
+    }
+    expect_silent_speakers()
+    {
+        if links_of "$1" | grep -q shatter-test-; then
+            links_of "$1" >&2
+            echo "$1 reached a playback device: $2" >&2
+            exit 1
+        fi
+    }
+    # The send is an output channel in its own right. No mix is needed.
+    "$binary" link send Phone
+    "$binary" assign app TestAppA Phone
+    wait_for_audio shatter.output.1 "direct send"
+    expect_silent_speakers shatter.output.1 "direct send"
+    # A named mix can feed the same send, and is silent until it is assigned.
+    "$binary" make out Mix
+    "$binary" assign app TestAppA Mix
+    sleep 1
+    expect_silent_speakers shatter.output.2 "unassigned mix"
+    device=$("$binary" list out | awk '/\[SEND\]/ { print $2; exit }')
+    "$binary" assign output Mix "$device"
+    wait_for_audio shatter.output.2 "named mix"
+    # Pairing again must reattach both. The channel and its routes persist.
+    for round in 1 2; do
+        "$binary" link stop Phone
+        sleep 0.5
+        "$binary" link send Phone
+        wait_for_audio shatter.output.1 "direct send after restart $round"
+        wait_for_audio shatter.output.2 "named mix after restart $round"
+        expect_silent_speakers shatter.output.1 "restart $round"
+        expect_silent_speakers shatter.output.2 "restart $round"
+    done
+    # Adding and removing a playback device leaves the device send alone.
+    speakers=$(listed_device_id "Shatter Test Speakers")
+    "$binary" assign output Mix "$speakers"
+    for attempt in $(seq 1 50); do
+        if [ "$(links_of shatter.output.2 | grep -c shatter-test-speakers)" -eq 2 ]; then break; fi
+        sleep 0.1
+    done
+    links_of shatter.output.2 | grep -q shatter-test-speakers || { echo "Mix did not reach the speakers" >&2; exit 1; }
+    "$binary" unassign output Mix "$speakers"
+    sleep 1
+    expect_silent_speakers shatter.output.2 "speakers removed"
+    wait_for_audio shatter.output.2 "speakers removed"
+    # The same mix must still reach a playback device with no send attached.
+    "$binary" unassign output Mix "$device"
+    "$binary" assign output Mix "$speakers"
+    sleep 1
+    [ "$(links_of shatter.output.2 | grep -c shatter-test-speakers)" -eq 2 ] || { pw-link -l >&2; echo "Mix lost its playback device" >&2; exit 1; }
+    "$binary" unassign output Mix "$speakers"
+    "$binary" assign output Mix "$device"
+    wait_for_audio shatter.output.2 "send reassigned"
+    # A show without the send must not remove it while the link is open.
+    "$binary" save show with-send
+    sed '/shatter.output.1/d' "$XDG_CONFIG_HOME/shatter/with-send.conf" >"$XDG_CONFIG_HOME/shatter/without-send.conf"
+    "$binary" load show without-send
+    "$binary" list out | grep -Eq '^\| Phone +\| shatter.output.1 .*VBAN Phone' || { "$binary" list out >&2; echo "show removed the open send" >&2; exit 1; }
+    "$binary" load show with-send
+    wait_for_audio shatter.output.1 "show restored"
+    "$binary" link stop Phone
     exit 0
 fi
 if printf '%s\n' "$inputs" | grep -Eq 'PipeWire|sink-[0-9]+|source-[0-9]+'; then
@@ -707,7 +833,7 @@ esac
 "$binary" --set-gain stream "$stream_a_id" -7
 "$binary" --set-mute stream "$stream_a_id" on
 "$binary" save show inactive-stream
-grep -F 'S "app-name:TestAppA" "pw-play" "pw-play" -7 1 2 "shatter.speakers" "shatter.output.1"' \
+grep -F 'S "app-name:TestAppA" "pw-play" "pw-play" -7 1 2 "shatter.speakers" 0 "shatter.output.1" 0' \
     "$XDG_CONFIG_HOME/shatter/inactive-stream.conf" >/dev/null || {
     echo "saved inactive playback stream omitted its output send" >&2
     cat "$XDG_CONFIG_HOME/shatter/inactive-stream.conf" >&2

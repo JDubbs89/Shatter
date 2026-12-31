@@ -112,7 +112,12 @@ int run_service()
                 if (!parse_link(input.substr(5), link, result) || !audio_engine.device_link(link, result))
                     reply = "ERR " + result + "\n";
                 else
-                    reply = ((link.action == mixer::DeviceLink::Action::list || link.action == mixer::DeviceLink::Action::browse || link.action == mixer::DeviceLink::Action::channels) ? "" : "OK ") + result;
+                    {
+                    using Action = mixer::DeviceLink::Action;
+                    const bool query = link.action == Action::list || link.action == Action::browse ||
+                        link.action == Action::channels || link.action == Action::saved || link.action == Action::overview;
+                    reply = (query ? "" : "OK ") + result;
+                }
                 if (!reply.ends_with('\n')) reply += '\n';
             } else if (input.starts_with("SEND-INC ") || input.starts_with("SEND-RESET ")) {
                 std::istringstream parsed{std::string(input)};

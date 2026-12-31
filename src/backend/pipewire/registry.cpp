@@ -160,6 +160,8 @@ void PipeWireBackend::on_global(void* data, std::uint32_t id, std::uint32_t,
         if (const char* name = spa_dict_lookup(props, PW_KEY_PORT_NAME)) port.name = name;
         std::lock_guard lock(backend.nodes_mutex_);
         backend.ports_[id] = port;
+        for (auto& output : backend.output_channels_)
+            if (output.in_use && output.node_id == port.node_id) output.ports_configured = true;
         const auto sink = backend.nodes_.find(port.node_id);
         for (auto& output : backend.output_channels_)
             if (output.in_use && (output.node_id == port.node_id ||
@@ -247,6 +249,22 @@ void PipeWireBackend::on_global(void* data, std::uint32_t id, std::uint32_t,
     }
 }
 
+// The policy can reconfigure a node after Shatter linked it. That replaces the
+// ports and drops the links. Hold the route until the new ports are announced.
+void PipeWireBackend::release_port_links_locked(const PortInfo& port)
+{
+    for (auto it = managed_links_.begin(); it != managed_links_.end();) {
+        if ((port.input ? it->sink_node : it->output_node) != port.node_id) { ++it; continue; }
+        for (auto& output : output_channels_) {
+            if (!output.in_use || output.node_id != it->output_node) continue;
+            for (std::size_t i = 0; i < output.assigned_sink_count; ++i)
+                if (output.assigned_sink_node_ids[i] == it->sink_node) output.assigned_sink_node_ids[i] = PW_ID_ANY;
+        }
+        if (it->proxy != nullptr) pw_proxy_destroy(it->proxy);
+        it = managed_links_.erase(it);
+    }
+}
+
 void PipeWireBackend::on_global_remove(void* data, std::uint32_t id)
 {
     auto& backend = *static_cast<PipeWireBackend*>(data);
@@ -267,6 +285,8 @@ void PipeWireBackend::on_global_remove(void* data, std::uint32_t id)
                     if (output.assigned_sink_node_ids[i] == id) output.assigned_sink_node_ids[i] = PW_ID_ANY;
             }
         }
+        if (const auto port = backend.ports_.find(id); port != backend.ports_.end())
+            backend.release_port_links_locked(port->second);
         for (auto& channel : backend.capture_channels_) {
             if (!channel.in_use || channel.source_node_id != id) continue;
             channel.source_node_id = PW_ID_ANY;

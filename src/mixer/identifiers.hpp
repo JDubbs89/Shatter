@@ -34,7 +34,10 @@ inline std::string make_stable_selector_id(std::string_view prefix, std::string_
 
 inline std::string stable_device_identity(std::string_view backend_identity, std::string_view name)
 {
-    if (backend_identity.starts_with("device:") || backend_identity.starts_with("device-name:"))
+    // Older shows saved a device link as a physical device.
+    if (backend_identity.starts_with("device:device-link:")) backend_identity.remove_prefix(7);
+    if (backend_identity.starts_with("device:") || backend_identity.starts_with("device-name:") ||
+        backend_identity.starts_with("device-link:"))
         return std::string(backend_identity);
     if (!backend_identity.empty()) return "device:" + std::string(backend_identity);
     return name.empty() ? std::string{} : "device-name:" + std::string(name);

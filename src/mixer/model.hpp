@@ -133,6 +133,7 @@ struct OutputChannel {
     RealtimeAccessGate input_gate;
     std::string name;
     bool capture_source = false;
+    bool link_send = false; // Control thread metadata. Feeds the device link of the same name.
     std::atomic<float> target_gain{1.0F};
     std::atomic<bool> muted{false};
     float smoothed_gain = 1.0F;

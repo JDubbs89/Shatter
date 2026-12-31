@@ -14,6 +14,7 @@ struct RouteItem {
     std::string scope, id, name;
     std::string label, detail, command;
     std::string send_selector{}, level{};
+    std::string section{};
 };
 
 // Both ends of a send edit the same edge. The UI keeps selectors, not backend

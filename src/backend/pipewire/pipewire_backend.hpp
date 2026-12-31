@@ -3,6 +3,7 @@
 #include "backend/iaudio_backend.hpp"
 #include "mixer/processor.hpp"
 #include "mixer/device_link.hpp"
+#include "backend/pipewire/saved_links.hpp"
 #include <pipewire/impl-module.h>
 #include <map>
 #include <memory>
@@ -10,6 +11,7 @@ namespace shatter::link {
 class Socket;
 template<class Datagram> class AudioEndpoint;
 template<class Datagram> struct BroadcastBrowser;
+template<class Datagram> class SavedDirectory;
 }
 #include "mixer/channel_controls.hpp"
 #include "mixer/audio_engine.hpp"
@@ -150,6 +152,8 @@ private:
         std::array<std::string, 8> assigned_sink_names{};
         std::array<std::string, 8> assigned_sink_identities{};
         std::size_t assigned_sink_count = 0;
+        bool ports_configured = false; // By either the policy or Shatter, for this stream.
+        bool explicit_ports = false;   // By Shatter, so Shatter also makes the links.
         pw_stream* stream = nullptr;
         spa_hook listener{};
         pw_stream_events events{};
@@ -230,12 +234,14 @@ private:
     void refresh_output_link_locked();
     bool invoke_output_request(OutputRequest& request, std::string& error);
     bool make_output_locked(std::string name, bool capture_source, std::string& error);
-    bool make_output_at_locked(std::string name, std::size_t slot, bool capture_source, std::string& error);
+    bool make_output_at_locked(std::string name, std::size_t slot, bool capture_source, std::string& error,
+                               const std::string& target = "-1");
     bool delete_output_locked(std::string_view selector, std::string& error);
     bool apply_config_locked(state::Show show, std::string& error);
     void restore_send_levels(mixer::SendLevels& levels, const state::SendGains& gains) const;
     std::uint32_t output_mask_for_identities(const std::vector<std::string>& identities) const;
     const NodeInfo* primary_sink_locked(const OutputChannel& output) const;
+    const NodeInfo* find_destination_locked(const state::DeviceBinding& saved) const;
     void restore_output_routes_locked(OutputChannel& output);
     static bool is_output_destination(const NodeInfo& node);
     static std::string output_destination_name(const NodeInfo& node);
@@ -246,8 +252,15 @@ private:
                                    bool assigned, std::string& error);
     bool assign_app_output_locked(std::string_view app_selector, std::string_view output_selector,
                                   bool assigned, std::string& error);
+    void detach_policy_target_locked(OutputChannel& output);
+    void release_port_links_locked(const PortInfo& port);
+    static std::string link_send_identity(std::string_view name);
+    static void update_link_send_locked(OutputChannel& output);
+    bool ensure_link_send(const std::string& name);
     OutputChannel* resolve_output_locked(std::string_view selector, std::string& error);
-    bool create_output_stream(OutputChannel& output, bool autoconnect, std::string& error);
+    bool create_output_stream(OutputChannel& output, bool autoconnect, std::string& error,
+                              const std::string& target = "-1");
+    bool configure_output_ports(OutputChannel& output);
     void destroy_output_stream(OutputChannel& output);
     void handle_playback_node(std::uint32_t node_id, NodeInfo node);
     void create_stream_sink(PlaybackStream& stream);
@@ -276,9 +289,24 @@ private:
     spa_source* peer_timer_ = nullptr;
     void pump_peers();
     bool peer_command(const mixer::DeviceLink&,std::string&);
+    bool start_link(const mixer::DeviceLink& link, const link::Saved* saved, int seconds, std::string& result);
+    bool open_saved(const SavedLinks::Item& item, int seconds, std::string& result);
+    bool start_peer(const mixer::DeviceLink& link, std::shared_ptr<link::AudioEndpoint<link::Socket>> endpoint,
+                    std::string& result);
+    std::string link_overview();
+    // Answers saved devices, stores new ones and restores their shared channels.
+    void service_links();
+    void open_directory();
+    std::map<std::string, std::chrono::steady_clock::time_point> ignored_calls_;
+    std::unique_ptr<SavedLinks> saved_links_;
+    std::shared_ptr<link::SavedDirectory<link::Socket>> directory_;
+    spa_source* link_timer_ = nullptr;
+    bool servicing_links_ = false;
+    std::chrono::steady_clock::time_point restore_shares_{};
     struct LinkSession {
         std::shared_ptr<PeerState> peer;
         mixer::DeviceLink link;
+        std::string saved_id; // Empty until both ends have stored the link.
         std::shared_ptr<link::Socket> bridge;
         LinkModule receiver, sender;
         std::shared_ptr<link::AudioEndpoint<link::Socket>> endpoint;

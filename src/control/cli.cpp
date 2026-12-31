@@ -41,6 +41,9 @@ constexpr std::string_view kUsage =
     "       shatter link edit <peer> <token> <up|down|mute|unmute>\n"
     "       shatter link list\n"
     "       shatter link stop <name>\n"
+    "       shatter link saved\n"
+    "       shatter link open <device|name|id>\n"
+    "       shatter link forget <device|name|id>\n"
 #endif
     "       shatter stop [engine|profile]\n"
     "       shatter list <in|out|all>\n"
@@ -320,7 +323,8 @@ int run_cli(int argc, char** argv)
         if (arg(1) == "link") {
             std::string command;
             for (int i = 2; i < argc; ++i) {
-                if (arg(i).find_first_of(" \t\r\n") != std::string_view::npos || arg(i).empty()) {
+                const bool device = i == 3 && argc == 4 && (arg(2) == "open" || arg(2) == "forget");
+                if (arg(i).empty() || arg(i).find_first_of(device ? "\t\r\n" : " \t\r\n") != std::string_view::npos) {
                     std::cerr << "Link arguments must be single words.\n";
                     return 1;
                 }
@@ -349,6 +353,10 @@ int run_cli(int argc, char** argv)
             if (link.action == mixer::DeviceLink::Action::browse) {
                 request("LINK browse");
                 std::this_thread::sleep_for(std::chrono::milliseconds(950));
+            }
+            if (link.action == mixer::DeviceLink::Action::saved) {
+                request("LINK saved"); // Ask who is there, then give them time to answer.
+                std::this_thread::sleep_for(std::chrono::milliseconds(1500));
             }
             return print_reply("LINK " + command);
 #endif

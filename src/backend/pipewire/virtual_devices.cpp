@@ -6,6 +6,7 @@
 #include <spa/param/audio/raw-utils.h>
 #include <spa/param/audio/raw.h>
 #include <spa/param/format.h>
+#include <spa/param/port-config.h>
 
 #include <array>
 #include <cmath>
@@ -154,8 +155,10 @@ void PipeWireBackend::create_stream_sink(PlaybackStream& stream)
     }
 }
 
-bool PipeWireBackend::create_output_stream(OutputChannel& output, bool autoconnect, std::string& error)
+bool PipeWireBackend::create_output_stream(OutputChannel& output, bool autoconnect, std::string& error,
+                                           const std::string& target)
 {
+    output.explicit_ports = output.ports_configured = false;
     output.events = {};
     output.events.version = PW_VERSION_STREAM_EVENTS;
     output.events.state_changed = &PipeWireBackend::on_output_state_changed;
@@ -175,6 +178,12 @@ bool PipeWireBackend::create_output_stream(OutputChannel& output, bool autoconne
         "state.restore-target", "false",
         PW_KEY_NODE_VIRTUAL, "true", PW_KEY_APP_NAME, "Shatter", nullptr);
     if (properties == nullptr) { error = "could not allocate PipeWire output properties"; return false; }
+    if (!autoconnect && !output.capture_source) {
+        // Stay silent until a destination is assigned. Without linger,
+        // WirePlumber destroys a node whose target is unset or missing.
+        pw_properties_set(properties, PW_KEY_TARGET_OBJECT, target.c_str());
+        pw_properties_set(properties, "node.linger", "true");
+    }
     output.stream = pw_stream_new(core_, description.c_str(), properties);
     if (output.stream == nullptr) { error = "could not create PipeWire output stream"; return false; }
     pw_stream_add_listener(output.stream, &output.listener, &output.events, &output);
@@ -190,6 +199,27 @@ bool PipeWireBackend::create_output_stream(OutputChannel& output, bool autoconne
         return false;
     }
     return true;
+}
+
+bool PipeWireBackend::configure_output_ports(OutputChannel& output)
+{
+    spa_audio_info_raw info{};
+    info.format = SPA_AUDIO_FORMAT_F32P;
+    info.rate = kSampleRate;
+    info.channels = kChannels;
+    info.position[0] = SPA_AUDIO_CHANNEL_FL;
+    info.position[1] = SPA_AUDIO_CHANNEL_FR;
+    std::array<std::uint8_t, 1024> storage{};
+    spa_pod_builder builder = SPA_POD_BUILDER_INIT(storage.data(), storage.size());
+    const auto* format = spa_format_audio_raw_build(&builder, SPA_PARAM_Format, &info);
+    const auto* config = static_cast<const spa_pod*>(spa_pod_builder_add_object(&builder,
+        SPA_TYPE_OBJECT_ParamPortConfig, SPA_PARAM_PortConfig,
+        SPA_PARAM_PORT_CONFIG_direction, SPA_POD_Id(SPA_DIRECTION_OUTPUT),
+        SPA_PARAM_PORT_CONFIG_mode, SPA_POD_Id(SPA_PARAM_PORT_CONFIG_MODE_dsp),
+        SPA_PARAM_PORT_CONFIG_format, SPA_POD_Pod(format)));
+    output.explicit_ports = output.ports_configured = output.stream != nullptr &&
+        pw_stream_set_param(output.stream, SPA_PARAM_PortConfig, config) >= 0;
+    return output.ports_configured;
 }
 
 void PipeWireBackend::destroy_output_stream(OutputChannel& output)

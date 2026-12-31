@@ -6,6 +6,8 @@
 #include <cerrno>
 #include <cstring>
 #include <future>
+#include <iomanip>
+#include <set>
 #include <sstream>
 
 namespace shatter::backend {
@@ -50,6 +52,10 @@ bool PipeWireBackend::device_link(const mixer::DeviceLink& link, std::string& re
 
 bool PipeWireBackend::update_device_link(const mixer::DeviceLink& link, std::string& result)
 {
+    if (!saved_links_) {
+        result = "Device links are starting";
+        return false;
+    }
     if (link.action == Action::browse) {
         if (!browser_) browser_ = std::make_shared<shatter::link::Browser>();
         result = browser_->list();
@@ -96,6 +102,10 @@ bool PipeWireBackend::update_device_link(const mixer::DeviceLink& link, std::str
         return peer_command(link,result);
     if (link.action == Action::stop) {
         if (existing == device_links_.end()) { result = "Unknown device link"; return false; }
+        // A connected device is told to stop. One that is not may still be calling.
+        const auto& ending = existing->second;
+        if (!ending.saved_id.empty() && !ending.endpoint->paired())
+            ignored_calls_[ending.saved_id] = std::chrono::steady_clock::now() + std::chrono::seconds(125);
         const bool peer = bool(existing->second.peer);
         device_links_.erase(existing);
         if (peer) pump_peers();
@@ -103,35 +113,164 @@ bool PipeWireBackend::update_device_link(const mixer::DeviceLink& link, std::str
         return true;
     }
 
-    const bool receive = link.action != Action::send;
-    const bool send = link.action != Action::receive;
-    if (existing != device_links_.end()) { result = "Stop the existing link first"; return false; }
-    if (device_links_.size() >= 16) { result = "Device link limit reached"; return false; }
-    if (link.action == Action::peer) return peer_command(link,result);
+    if (link.action == Action::saved) {
+        std::ostringstream rows;
+        const auto online = directory_->online();
+        for (const auto& item : saved_links_->items()) {
+            const bool active = std::any_of(device_links_.begin(), device_links_.end(),
+                [&](const auto& s) { return s.second.saved_id == item.id; });
+            rows << item.link.device.name << "  " << item.link.kind() << ' ' << item.link.name
+                 << (item.link.encrypted ? "  Encrypted" : "  Plain")
+                 << (active ? "  Open" : online.contains(item.id) ? "  Online" : "  Offline") << "  " << item.id << '\n';
+        }
+        result = saved_links_->items().empty() ? "No saved devices. Pair one with a code first" : rows.str();
+        return true;
+    }
+    if (link.action == Action::overview) { result = link_overview(); return true; }
+    if (link.action == Action::open || link.action == Action::forget) {
+        const auto* item = saved_links_->resolve(link.source, result);
+        if (!item) return false;
+        if (link.action == Action::open) {
+            ignored_calls_.erase(item->id);
+            return open_saved(*item, 120, result);
+        }
+        const auto id = item->id;
+        result = "Forgot " + item->link.name + " on " + item->link.device.name;
+        std::erase_if(device_links_, [&](const auto& s) { return s.second.saved_id == id; });
+        if (!saved_links_->erase(id)) { result = "Cannot write the saved devices file"; return false; }
+        directory_->set(saved_links_->links());
+        return true;
+    }
+    return start_link(link, nullptr, 120, result);
+}
+
+bool PipeWireBackend::open_saved(const SavedLinks::Item& item, int seconds, std::string& result)
+{
+    for (const auto& [name, session] : device_links_)
+        if (session.saved_id == item.id && session.endpoint->alive()) { result = name + " is already open"; return false; }
+    mixer::DeviceLink link;
+    link.name = item.link.name;
+    link.encrypted = item.link.encrypted;
+    link.action = item.link.peer ? Action::peer : item.link.sends ? Action::send : Action::receive;
+    const auto saved = item.link;
+    return start_link(link, &saved, seconds, result);
+}
+
+void PipeWireBackend::open_directory()
+{
+    saved_links_ = std::make_unique<SavedLinks>(mixer::state::Store{}.directory() / "saved-devices");
+    directory_ = std::make_shared<shatter::link::Directory>();
+    directory_->set(saved_links_->links());
+}
+
+void PipeWireBackend::service_links()
+{
+    for (const auto& id : directory_->take_calls()) {
+        const auto pause = ignored_calls_.find(id);
+        if (pause != ignored_calls_.end() && std::chrono::steady_clock::now() < pause->second) continue;
+        const auto* item = saved_links_->find(id);
+        std::string ignored;
+        if (item) open_saved(*item, 10, ignored);
+    }
+    std::vector<std::string> ended;
+    for (auto& [name, session] : device_links_) {
+        if (!session.endpoint) continue;
+        // The saved list shows the device from here on.
+        if (!session.endpoint->alive() && !session.saved_id.empty()) { ended.push_back(name); continue; }
+        shatter::link::Saved saved;
+        if (!session.endpoint->paired() || !session.endpoint->saved(saved)) continue;
+        const auto id = saved.id();
+        const auto* item = saved_links_->find(id);
+        // Also refresh the name of a device that has been renamed.
+        if (item && item->link.device.name == saved.device.name) { session.saved_id = id; continue; }
+        if (!session.saved_id.empty() && !item) continue; // Forgotten during the session.
+        if (!saved_links_->put(saved)) continue;
+        session.saved_id = id;
+        directory_->set(saved_links_->links());
+    }
+    for (const auto& name : ended) device_links_.erase(name);
+}
+
+// One line per session, saved device and open invitation, for the interface.
+std::string PipeWireBackend::link_overview()
+{
+    std::ostringstream rows;
+    std::string own;
+    if (!browser_) browser_ = std::make_shared<shatter::link::Browser>();
+    const auto online = directory_->online();
+    std::set<std::string> active;
+    for (const auto& [name, session] : device_links_) {
+        const auto state = session.endpoint->state();
+        const auto action = session.link.action;
+        const bool waiting = state.starts_with("Calling") || state.starts_with("Reconnecting") ||
+            state.starts_with("Pairing") || state.starts_with("Finding");
+        const auto* item = saved_links_->find(session.saved_id);
+        active.insert(session.saved_id);
+        own += session.endpoint->id() + '\n';
+        rows << "session " << name << ' ' << (action == Action::peer ? "peer" : action == Action::send ? "send" : "receive")
+             << ' ' << (session.link.encrypted ? "aes" : "plain") << ' '
+             << (!session.endpoint->alive() ? "failed" : session.endpoint->paired() ? "paired" :
+                 state.starts_with("Code ") ? "code" : waiting ? "waiting" : "failed") << ' '
+             << std::quoted(state.starts_with("Code ") ? state.substr(5, 8) + " " + session.endpoint->id().substr(session.endpoint->id().size() - 6) : state.substr(0, state.find("  "))) << ' '
+             << std::quoted(item ? item->link.device.name : "") << '\n';
+    }
+    for (const auto& item : saved_links_->items())
+        if (!active.contains(item.id))
+            rows << "saved " << item.id << ' ' << item.link.name << ' ' << item.link.kind() << ' '
+                 << (item.link.encrypted ? "aes" : "plain") << ' ' << (online.contains(item.id) ? "online" : "offline")
+                 << ' ' << std::quoted(item.link.device.name) << '\n';
+    std::istringstream offers(browser_->list());
+    for (std::string offer; std::getline(offers, offer);)
+        if (own.find(offer) == std::string::npos) rows << "offer " << offer << '\n';
+    return "LINKS\n" + rows.str();
+}
+
+bool PipeWireBackend::start_link(const mixer::DeviceLink& link, const shatter::link::Saved* saved, int seconds,
+                                 std::string& result)
+{
     using namespace shatter::link;
+    const auto existing = device_links_.find(link.name);
+    if (existing != device_links_.end()) {
+        if (existing->second.endpoint->alive()) { result = "Stop the existing link first"; return false; }
+        device_links_.erase(existing);
+    }
+    if (device_links_.size() >= 16) { result = "Device link limit reached"; return false; }
+    const auto connect = [&](Socket* bridge, int port) {
+        return saved ? std::make_shared<shatter::link::Endpoint>(*saved, saved_links_->self(), bridge, port, std::chrono::seconds(seconds)) :
+            std::make_shared<shatter::link::Endpoint>(link.offer.empty() ? link.name : link.offer, link.code,
+                                       link.action == Action::peer, bridge, port, link.encrypted, saved_links_->self());
+    };
+    const auto id = saved ? saved->id() : std::string{};
+    if (link.action == Action::peer) {
+        if (!start_peer(link, connect(nullptr, 0), result)) return false;
+        auto& session = device_links_[link.name];
+        session.link.encrypted = link.encrypted;
+        session.saved_id = id;
+        return true;
+    }
+    const bool send = link.action == Action::send;
     auto bridge = std::make_shared<Socket>(false,true);
-    const int inputPort = receive ? Socket(false,true).port() : 0;
+    const int inputPort = send ? 0 : Socket(false,true).port();
     auto& session = device_links_[link.name];
     session.link.action = link.action;
+    session.link.encrypted = link.encrypted;
+    session.saved_id = id;
     session.bridge = bridge;
-    auto direction = link;
-    direction.action = Action::receive;
-    const bool received = !receive || session.receiver.load(context_, direction, inputPort, result);
-    direction.action = Action::send;
-    if (!received || (send && !session.sender.load(context_, direction, bridge->port(), result))) {
-        device_links_.erase(link.name);
-        return false;
-    }
     try {
-        session.endpoint = std::make_shared<shatter::link::Endpoint>(link.offer.empty() ? link.name : link.offer,
-            link.code, link.action == Action::peer, bridge.get(), inputPort, link.encrypted);
+        // The endpoint comes first. Loading a module can run other loop callbacks.
+        session.endpoint = connect(bridge.get(), inputPort);
+        if (!(send ? session.sender.load(context_, link, bridge->port(), result) :
+                     session.receiver.load(context_, link, inputPort, result))) {
+            device_links_.erase(link.name);
+            return false;
+        }
     } catch (...) {
         device_links_.erase(link.name);
         throw;
     }
-    // Expose the input immediately, even if the other console has not sent
+    // Expose the input immediately, even if the other device has not sent
     // its first packet yet. The live stream resolves the same channel key.
-    if (receive) {
+    if (!send) {
         NodeInfo input;
         input.application = link.name;
         input.identity = "device-link:" + link.name;
@@ -139,7 +278,7 @@ bool PipeWireBackend::update_device_link(const mixer::DeviceLink& link, std::str
         {
             std::lock_guard lock(nodes_mutex_);
             index = get_or_create_channel_locked(input);
-            if (index < max_app_channels) app_channels_[index].link_peer = link.action == Action::peer;
+            if (index < max_app_channels) app_channels_[index].link_peer = false;
         }
         if (index == max_app_channels) {
             device_links_.erase(link.name);
@@ -148,7 +287,8 @@ bool PipeWireBackend::update_device_link(const mixer::DeviceLink& link, std::str
         }
     }
     result = session.endpoint->state();
-    if (send) result += ". Assign a named output to vban." + link.name;
+    if (send) result += ensure_link_send(link.name) ? ". Route channels to output " + link.name :
+        ". Assign a named output to vban." + link.name;
     return true;
 }
 

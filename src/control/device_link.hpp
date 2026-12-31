@@ -13,12 +13,21 @@ inline bool parse_link(std::string_view command, mixer::DeviceLink& link, std::s
     std::istringstream input{std::string(command)};
     std::string action, extra;
     link = {};
-    error = "Expected list, browse, stop NAME, send/peer NAME [--encrypt] or receive OFFER CODE";
+    error = "Expected list, browse, saved, open/forget DEVICE, stop NAME, send/peer NAME [--encrypt] or receive OFFER CODE";
     if (!(input >> action)) return false;
     if (action == "list") return !(input >> extra);
     if (action == "browse") {
         link.action = Action::browse;
         return !(input >> extra);
+    }
+    if (action == "saved" || action == "overview") {
+        link.action = action == "saved" ? Action::saved : Action::overview;
+        return !(input >> extra);
+    }
+    if (action == "open" || action == "forget") {
+        link.action = action == "open" ? Action::open : Action::forget;
+        error = "Name a saved device, channel or ID from link saved";
+        return static_cast<bool>(std::getline(input >> std::ws, link.source));
     }
     if (action == "receive") {
         error = "Select a broadcast and enter its eight-digit code";

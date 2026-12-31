@@ -8,10 +8,10 @@ int main()
     bool reordered = false;
     bool muted = false;
     bool direct = false, device = false, created = false, app_on = true;
-    bool receiving = false, sending = false, routed = false;
+    bool forgotten = false, called = false, receiving = false, sending = false, routed = false, fed = false;
     bool renamed = false, unplugged = false;
     std::string access = "off";
-    int frame = 0, send_db = 0, polls = 0, remote_db = 0;
+    int sends = 0, frame = 0, send_db = 0, polls = 0, remote_db = 0;
     const auto request = [&](std::string_view command) -> std::string {
         if (!started) return {};
         if (command == "LINK channels Studio") {
@@ -25,10 +25,23 @@ int main()
         if (command == "LINK share Studio app:app-A edit") { access = "edit"; return "OK Access updated\n"; }
         if (command == "LINK share Studio app:app-A off") { access = "off"; return "OK Access updated\n"; }
         if (command == "LINK edit Studio 6.7 down") { --remote_db; return "OK Requested change\n"; }
-        if (command == "LINK list") return peer ? "Peer Studio  Paired local  Encrypted  Open sharing with Enter\n" : "No device links\n";
+        if (command == "LINK overview") {
+            std::string rows = "LINKS\n";
+            if (peer) rows += "session Studio peer aes paired \"Paired local\" \"\"\n";
+            if (receiving) rows += "session Phone receive plain paired \"Paired local\" \"Pixel\"\n";
+            if (sending) rows += ++sends < 3 ? "session Return send plain code \"01234567 c0ffee\" \"\"\n" :
+                "session Return send plain paired \"Paired local\" \"Tablet\"\n";
+            if (called) rows += "session Car send aes waiting \"Calling\" \"Old phone\"\n";
+            else if (!forgotten) rows += "saved 00000000000000aa Car send aes offline \"Old phone\"\n";
+            rows += "saved 00000000000000bb Voice receive plain online \"Laptop\"\n";
+            if (!receiving) rows += "offer Phone@Saaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n";
+            return rows;
+        }
+        if (command == "LINK open 00000000000000aa") { called = true; return "OK Calling\n"; }
+        if (command == "LINK stop Car") { called = false; return "OK stopped\n"; }
+        if (command == "LINK forget 00000000000000aa") { forgotten = true; return "OK Forgot\n"; }
         if (command == "LINK peer Studio --encrypt") { peer = true; return "OK linked\n"; }
         if (command == "LINK stop Studio") { peer = false; return "OK stopped\n"; }
-        if (command == "LINK browse") return "Phone@Saaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n";
         if (command == "LINK receive Phone@Saaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 01234567") { receiving = true; return "OK listening\n"; }
         if (command == "LINK send Return") { sending = true; return "OK ready\n"; }
         if (command == "MIXER") {
@@ -60,7 +73,8 @@ int main()
         if (command == "ROUTING-LEVELS") {
             std::string rows =
                 std::string("app app-A ") + (renamed ? "Quiet" : "Browser") + " app - " +
-                (app_on ? "1 shatter.speakers " + std::to_string(send_db) : "0") + "\n" +
+                std::to_string(app_on + fed) + (app_on ? " shatter.speakers" : "") + (fed ? " shatter.output.3" : "") +
+                (app_on ? " " + std::to_string(send_db) : "") + (fed ? " 0" : "") + "\n" +
                 "stream stream-1 Music stream app-A " + (direct ? "1 shatter.speakers -3" : "0") + "\n" +
                 "capture source-B Microphone capture - 0\n"
                 "output shatter.speakers Speakers default - 1 device-A\n"
@@ -70,8 +84,9 @@ int main()
             rows += "device device-A Headphones device - 0\n";
             if (peer || receiving) rows += std::string("app app-phone ") + (peer ? "\"Studio / Guitar\" \"peer link\"" : "Phone \"device link\"") +
                 " - 1 shatter.speakers -2\n";
-            if (sending) rows += "device device-link Return \"device link\" - 0\n";
-            return "ROUTING-LEVELS " + std::to_string(7 + created - unplugged + (peer || receiving) + sending) + "\n" + rows;
+            if (sending) rows += "output shatter.output.3 Return \"device link\" - 1 device-link\n"
+                "device device-link Return \"device link\" - 0\n";
+            return "ROUTING-LEVELS " + std::to_string(7 + created - unplugged + (peer || receiving) + 2 * sending) + "\n" + rows;
         }
         if (command == "APP-OUTPUT-UNASSIGN \"app-A\" \"shatter.speakers\"") app_on = false;
         else if (command == "APP-OUTPUT-ASSIGN \"app-A\" \"shatter.speakers\"") app_on = true;
@@ -84,6 +99,8 @@ int main()
         else if (command == "OUTPUT-DEVICE-UNASSIGN \"shatter.output.1\" \"device-A\"") device = false;
         else if (command == "OUTPUT-DEVICE-ASSIGN \"shatter.output.1\" \"device-link\"") routed = true;
         else if (command == "OUTPUT-DEVICE-UNASSIGN \"shatter.output.1\" \"device-link\"") routed = false;
+        else if (command == "APP-OUTPUT-ASSIGN \"app-A\" \"shatter.output.3\"") fed = true;
+        else if (command == "APP-OUTPUT-UNASSIGN \"app-A\" \"shatter.output.3\"") fed = false;
         else if (command == "OUTPUT-MAKE \"Quick Mic\" capture") created = true;
         else if (command == "OUTPUT-DELETE \"Quick Mic\"") created = false;
         else if (command == "RENAME APP \"app-A\" \"Quiet\"") renamed = true;

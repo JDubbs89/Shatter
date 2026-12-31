@@ -78,6 +78,7 @@ public:
     bool has_show(std::string_view name) const;
     bool default_show(std::string& name, std::string& error) const;
     bool set_default_show(std::string_view name, std::string& error) const;
+    std::filesystem::path directory() const { return default_show_path().parent_path(); }
 
 private:
     std::filesystem::path config_path(std::string_view name) const;

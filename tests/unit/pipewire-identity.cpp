@@ -1,5 +1,6 @@
 #include "backend/pipewire/default_sink.hpp"
 #include "backend/pipewire/device_identity.hpp"
+#include "mixer/identifiers.hpp"
 
 #include <gtest/gtest.h>
 
@@ -24,4 +25,12 @@ TEST(PipeWireIdentity, ReadsDefaultDeviceNameAndRejectsMixerIngress)
     EXPECT_TRUE(default_sink_name(R"({"name":"shatter.stream.42"})").empty());
     EXPECT_TRUE(default_sink_name(R"({"name":null})").empty());
     EXPECT_TRUE(default_sink_name("invalid").empty());
+}
+
+TEST(PipeWireIdentity, DeviceLinksKeepTheirIdentityInShows)
+{
+    using shatter::mixer::stable_device_identity;
+    EXPECT_EQ(stable_device_identity("device-link:vban.Phone", "VBAN Phone"), "device-link:vban.Phone");
+    EXPECT_EQ(stable_device_identity("device:device-link:vban.Phone", ""), "device-link:vban.Phone");
+    EXPECT_EQ(stable_device_identity("alsa:0", "Speakers"), "device:alsa:0");
 }

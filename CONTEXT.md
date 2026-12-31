@@ -67,11 +67,14 @@ A channel’s routed contribution to an output channel or mix bus, with its own 
 _Avoid_: Link (a PipeWire graph connection is not necessarily a mixer send)
 
 **Device link**:
-A named network audio connection between a Shatter console and a device. Receive provides a playback channel. Send provides a destination for a named output channel. Peer pairs two consoles, which then choose individual channels to share. Each shared channel carries one stereo stream, and each console controls its own sends.
+A named network audio connection between a Shatter console and a device. Receive provides a playback channel. Send provides an output channel of the same name, and a destination that other named outputs can also feed. Peer pairs two consoles, which then choose individual channels to share. Each shared channel carries one stereo stream, and each console controls its own sends.
 
 **Device link invitation**:
-A short-lived LAN announcement opened by a sender or the initiating peer. One subscriber selects it and enters the eight-digit code displayed by the initiator. The initiator can enable encryption for the session, including both directions of a peer link. Pairing registers the peer for this session only. A saved route does not grant network access.
+A short-lived LAN announcement opened by a sender or the initiating peer. One subscriber selects it and enters the eight-digit code displayed by the initiator. The initiator can enable encryption for the session, including both directions of a peer link. Pairing creates a saved device on both ends. A saved route does not grant network access.
+
+**Saved device**:
+A paired channel that either end can reopen without a code, using a secret both derived when pairing. Forgetting it on one end is enough to end that access.
 
 **Channel access**:
-What a console peer may do with one of the owner’s channels: private, listen or edit. Listen allows hearing and routing it locally. Edit also allows changing the owner’s gain and mute. It is granted per channel and per session.
+What a console peer may do with one of the owner’s channels: private, listen or edit. Listen allows hearing and routing it locally. Edit also allows changing the owner’s gain and mute. It is granted per channel and restored when a saved peer reconnects, except for single streams.
 _Avoid_: Permission level, role

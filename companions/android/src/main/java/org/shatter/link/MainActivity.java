@@ -22,19 +22,24 @@ public final class MainActivity extends Activity {
     private static final int BG = 0xff0d121b, PANEL = 0xff18212f, LINE = 0xff344154;
     private static final int WHITE = 0xfff1f5ff, MUTED = 0xffb0bfd2, SEND = 0xffffbd69,
         PLAY = 0xff60e4dc, BOTH = 0xffc7adff, ERROR = 0xffff979c;
-    private static final int[] ACCENT = {SEND, PLAY, BOTH};
-    private static final String[] ACTION = {"Start sharing", "Start listening", "Share and listen"};
-    private final Button[] modes = new Button[3];
+    private static final int[] ACCENT = {SEND, PLAY, BOTH, PLAY};
+    private static final int SAVED = 3, OFF = 0xff5b6a80;
+    private static final String[] ACTION = {"Start sharing", "Start listening", "Share and listen", ""};
+    private final Button[] modes = new Button[4];
     private ScrollView scroll;
-    private LinearLayout setup, sendPanel, playPanel, results, session;
-    private TextView description, scanHint, error, status, pairing, outgoing, incoming, badge;
+    private LinearLayout setup, savedPanel, sendPanel, playPanel, results, session;
+    private TextView description, scanHint, error, status, pairing, outgoing, incoming, badge, muteNote, quietHint;
+    private LevelView sendLevel, playLevel;
     private Button start, scan;
     private EditText channel, code;
-    private Switch encrypt;
+    private Switch encrypt, quiet;
     private Intent pending;
     private int mode;
     private String selected;
     private boolean launching, scanning;
+    private long directory, ignoreCalls;
+    private java.util.List<SavedLinks.Item> links = java.util.List.of();
+    private java.util.Set<String> online = java.util.Set.of();
     private String lastStatus;
 
     private int dp(int n) { return Math.round(n * getResources().getDisplayMetrics().density); }
@@ -144,15 +149,18 @@ public final class MainActivity extends Activity {
         var tabs = add(setup,new LinearLayout(this),0);
         tabs.setBackground(box(PANEL,16,0));
         tabs.setPadding(dp(4),dp(4),dp(4),dp(4));
-        String[] titles = {"Send","Listen","Both"};
-        for (int i=0;i<3;i++) {
-            final int index = i;
-            Button tab = button(tabs,titles[i],0,() -> choose(index));
+        String[] titles = {"Send","Listen","Both","Saved"};
+        for (int index : new int[]{SAVED,0,1,2}) {
+            Button tab = button(tabs,titles[index],0,() -> choose(index));
             tab.setLayoutParams(new LinearLayout.LayoutParams(0,WRAP_CONTENT,1));
-            tab.setPadding(dp(4),dp(10),dp(4),dp(10));
-            modes[i] = tab;
+            tab.setPadding(dp(2),dp(10),dp(2),dp(10));
+            tab.setMinWidth(0);
+            tab.setMinimumWidth(0);
+            tab.setMaxLines(1);
+            modes[index] = tab;
         }
         description = text(setup,"",15,MUTED,16);
+        savedPanel = column(setup,6,false);
         sendPanel = column(setup,18,true);
         text(sendPanel,"SEND   /   OUTGOING",12,SEND,0);
         text(sendPanel,"Phone playback",21,WHITE,5);
@@ -166,7 +174,16 @@ public final class MainActivity extends Activity {
         encrypt.setTextSize(15);
         encrypt.setSwitchPadding(dp(12));
         encrypt.setChecked(state != null && state.getBoolean("encrypt"));
-        text(sendPanel,"Only supported app audio is shared. Your microphone and video stay private.",14,MUTED,3);
+        quiet = add(sendPanel,new Switch(this),4);
+        quiet.setMinHeight(dp(48));
+        quiet.setText("Mute this phone while sending");
+        quiet.setTextColor(WHITE);
+        quiet.setTextSize(15);
+        quiet.setSwitchPadding(dp(12));
+        quiet.setChecked(getPreferences(0).getBoolean("quiet",true));
+        quiet.setOnCheckedChangeListener((view,on) -> getPreferences(0).edit().putBoolean("quiet",on).apply());
+        quietHint = text(sendPanel,"",14,MUTED,0);
+        text(sendPanel,"Only supported app audio is shared. Your microphone and video stay private.",14,MUTED,10);
 
         playPanel = column(setup,18,true);
         text(playPanel,"PLAY   /   INCOMING",12,PLAY,0);
@@ -197,28 +214,145 @@ public final class MainActivity extends Activity {
         pairing.setAutoSizeTextTypeUniformWithConfiguration(16,32,1,android.util.TypedValue.COMPLEX_UNIT_SP);
         pairing.setMaxLines(1);
         outgoing = text(session,"",16,SEND,16);
+        sendLevel = add(session,new LevelView(this,"Outgoing",SEND),8);
+        muteNote = text(session,"",14,MUTED,4);
         incoming = text(session,"",16,PLAY,16);
-        Button stop = button(session,"Stop session",22,() -> stopService(new Intent(this,LinkService.class)));
+        playLevel = add(session,new LevelView(this,"Incoming",PLAY),8);
+        Button stop = button(session,"Stop session",22,() -> {
+            // A connected device is told to stop. One that is not would call straight back.
+            if (!LinkService.sharing.startsWith("Paired") && !LinkService.listening.startsWith("Paired")) ignoreCalls();
+            stopService(new Intent(this,LinkService.class));
+        });
         paint(stop,0xff422733,ERROR,0);
         text(form,"Use a trusted local network. Both devices must be on the same LAN.",13,MUTED,18);
         if (state != null) pending = state.getParcelable("pending");
-        choose(state == null ? 0 : state.getInt("mode"));
+        links = SavedLinks.load(this);
+        choose(state != null ? state.getInt("mode") : links.isEmpty() ? 0 : SAVED);
     }
 
     private void choose(int index) {
         mode = index;
         error.setVisibility(View.GONE);
-        for (int i=0;i<3;i++) {
+        for (int i=0;i<4;i++) {
             modes[i].setSelected(i==index);
             paint(modes[i],i==index ? ACCENT[index] : PANEL,i==index ? BG : MUTED,0);
         }
-        sendPanel.setVisibility(index==1 ? View.GONE : View.VISIBLE);
-        playPanel.setVisibility(index==0 ? View.GONE : View.VISIBLE);
-        description.setText(index==0 ? "Send audio to Shatter. A pairing code appears after you approve capture." :
+        sendPanel.setVisibility(index==1 || index==SAVED ? View.GONE : View.VISIBLE);
+        playPanel.setVisibility(index==0 || index==SAVED ? View.GONE : View.VISIBLE);
+        savedPanel.setVisibility(index==SAVED ? View.VISIBLE : View.GONE);
+        start.setVisibility(index==SAVED ? View.GONE : View.VISIBLE);
+        if (index==SAVED) showSaved();
+        else description.setText(index==0 ? "Send audio to Shatter. A pairing code appears after you approve capture." :
             index==1 ? "Play a mix from Shatter through this phone." :
             "Listen to one mix and share phone playback on a separate channel. Each direction pairs separately.");
+        quiet.setEnabled(index!=2);
+        quiet.setAlpha(index==2 ? 0.5f : 1);
+        quietHint.setText(index==2 ? "Not available while listening. It would also mute the incoming mix." :
+            "Shatter gets full volume whatever this phone's volume is.");
         start.setText(ACTION[index]);
         paint(start,ACCENT[index],BG,0);
+    }
+
+    private static String key(SavedLinks.Item item) { return item.deviceId; }
+
+    /** One card per device, with a button for each saved direction. */
+    private void showSaved() {
+        description.setText(links.isEmpty() ? "Devices you pair with a code appear here." :
+            "Connect without a code. Keep this app open to let a saved device connect to it.");
+        savedPanel.removeAllViews();
+        var devices = new java.util.LinkedHashMap<String,java.util.List<SavedLinks.Item>>();
+        for (var item : links) devices.computeIfAbsent(key(item),k -> new java.util.ArrayList<>()).add(item);
+        var cards = new java.util.ArrayList<>(devices.values());
+        cards.sort(java.util.Comparator.comparing(card -> card.stream().noneMatch(i -> online.contains(i.id))));
+        for (var card : cards) {
+            boolean here = card.stream().anyMatch(i -> online.contains(i.id));
+            var panel = column(savedPanel,12,true);
+            text(panel,here ? "●  ONLINE" : "○  OFFLINE",12,here ? PLAY : MUTED,0);
+            text(panel,card.get(0).device,21,here ? WHITE : MUTED,5);
+            SavedLinks.Item send = null, play = null;
+            for (var item : card) {
+                boolean up = online.contains(item.id);
+                if (item.sends) { if (send == null && up) send = item; }
+                else if (play == null && up) play = item;
+                Button b = button(panel,(item.sends ? "Send   /   " : "Listen   /   ") + item.name +
+                    (item.encrypted ? "   ·   Encrypted" : ""),10,() -> openSaved(item.sends ? item : null,item.sends ? null : item));
+                paint(b,PANEL,up ? item.sends ? SEND : PLAY : OFF,up ? item.sends ? SEND : PLAY : LINE);
+                b.setEnabled(up);
+                b.setOnLongClickListener(v -> { forget(item); return true; });
+            }
+            if (send != null && play != null) {
+                final var s = send;
+                final var p = play;
+                paint(button(panel,"Share and listen",10,() -> openSaved(s,p)),BOTH,BG,0);
+            }
+            Button forget = button(panel,"Forget",10,() -> forget(card.toArray(new SavedLinks.Item[0])));
+            paint(forget,PANEL,MUTED,0);
+        }
+    }
+
+    private void forget(SavedLinks.Item... items) {
+        new android.app.AlertDialog.Builder(this)
+            .setTitle("Forget " + items[0].device + "?")
+            .setMessage("You need a new pairing code to connect again.")
+            .setNegativeButton("Cancel",null)
+            .setPositiveButton("Forget",(dialog,which) -> {
+                for (var item : items) SavedLinks.forget(this,item.id);
+                closeDirectory();
+                links = SavedLinks.load(this);
+                choose(SAVED);
+            }).show();
+    }
+
+    private void openSaved(SavedLinks.Item send, SavedLinks.Item play) {
+        if (LinkService.active || pending != null || launching) return;
+        error.setVisibility(View.GONE);
+        pending = new Intent(this,LinkService.class)
+            .putExtra("quiet",getPreferences(0).getBoolean("quiet",true))
+            .putExtra("send",send == null ? null : send.name)
+            .putExtra("savedSend",send == null ? null : send.line)
+            .putExtra("receive",play == null ? null : play.name)
+            .putExtra("savedReceive",play == null ? null : play.line);
+        begin(send != null);
+    }
+
+    // The other end gives up calling after two minutes.
+    private void ignoreCalls() { ignoreCalls = android.os.SystemClock.elapsedRealtime() + 125_000; }
+
+    private void closeDirectory() {
+        if (directory != 0) LinkService.closeDirectory(directory);
+        directory = 0;
+        online = java.util.Set.of();
+    }
+
+    /** While the app is open and idle, saved devices can find it and call it. */
+    private void watchSaved() {
+        if (LinkService.active || launching || pending != null) {
+            if (LinkService.active) closeDirectory();
+            return;
+        }
+        if (directory == 0) {
+            links = SavedLinks.load(this);
+            if (mode == SAVED) showSaved();
+            if (links.isEmpty()) return;
+            var lines = new StringBuilder();
+            for (var item : links) lines.append(item.line).append('\n');
+            directory = LinkService.openDirectory(lines.toString());
+        }
+        var seen = new java.util.HashSet<String>();
+        SavedLinks.Item send = null, play = null;
+        for (String row : LinkService.pollDirectory(directory).split("\n")) {
+            if (row.startsWith("online ")) seen.add(row.substring(7));
+            if (!row.startsWith("call ")) continue;
+            for (var item : links) if (item.id.equals(row.substring(5))) {
+                if (item.sends) send = item; else play = item;
+            }
+        }
+        if (!seen.equals(online)) {
+            online = seen;
+            if (mode == SAVED) showSaved();
+        }
+        if ((send != null || play != null) && android.os.SystemClock.elapsedRealtime() >= ignoreCalls)
+            openSaved(send,play);
     }
 
     private void problem(String message) {
@@ -296,10 +430,15 @@ public final class MainActivity extends Activity {
         error.setVisibility(View.GONE);
         pending = new Intent(this,LinkService.class)
             .putExtra("encrypt",encrypt.isChecked())
+            .putExtra("quiet",quiet.isChecked())
             .putExtra("code",listen ? pin : "")
             .putExtra("send",share ? name : null)
             .putExtra("receive",listen ? selected : null);
         code.setText("");
+        begin(share);
+    }
+
+    private void begin(boolean share) {
         if (!share) { launch(); return; }
         if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
             requestPermissions(new String[]{android.Manifest.permission.RECORD_AUDIO},1);
@@ -310,8 +449,9 @@ public final class MainActivity extends Activity {
         boolean active = LinkService.active;
         if (active) launching = false;
         String send = LinkService.sharing, play = LinkService.listening;
-        String key = active + "|" + send + "|" + play + "|" + LinkService.status;
+        String key = active + "|" + send + "|" + play + "|" + LinkService.status + "|" + LinkService.muteNote;
         if (key.equals(lastStatus)) return;
+        boolean wasActive = lastStatus != null && lastStatus.startsWith("true");
         lastStatus = key;
         setup.setVisibility(active ? View.GONE : View.VISIBLE);
         session.setVisibility(active ? View.VISIBLE : View.GONE);
@@ -326,28 +466,59 @@ public final class MainActivity extends Activity {
         }
         boolean live = (!send.isEmpty() || !play.isEmpty()) &&
             (send.isEmpty() || send.startsWith("Paired")) && (play.isEmpty() || play.startsWith("Paired"));
-        badge.setText(live ? "LIVE" : "PAIRING");
+        boolean calling = send.startsWith("Calling") || play.startsWith("Calling");
+        boolean lost = send.startsWith("Reconnecting") || play.startsWith("Reconnecting");
+        badge.setText(live ? "LIVE" : lost ? "WAITING" : calling ? "CALLING" : "PAIRING");
         badge.setTextColor(live ? PLAY : SEND);
         boolean showCode = send.startsWith("Code ") && send.length() >= 13;
-        status.setText(showCode ? "Enter this code on the receiver" : live ? "Audio connected" : "Connecting…");
+        status.setText(showCode ? "Enter this code on the receiver" : live ? "Audio connected" : lost ? "Connection lost. Reconnecting…" :
+            calling ? "Calling the other device…" : "Connecting…");
         pairing.setVisibility(showCode ? View.VISIBLE : View.GONE);
         pairing.setText(showCode ? send.substring(5,9) + " " + send.substring(9,13) : "");
         outgoing.setVisibility(send.isEmpty() ? View.GONE : View.VISIBLE);
         incoming.setVisibility(play.isEmpty() ? View.GONE : View.VISIBLE);
+        sendLevel.setVisibility(outgoing.getVisibility());
+        playLevel.setVisibility(incoming.getVisibility());
+        muteNote.setText(LinkService.muteNote);
+        muteNote.setVisibility(LinkService.muteNote.isEmpty() ? View.GONE : View.VISIBLE);
         outgoing.setText("SEND   /   " + LinkService.sendName + "\n" +
             (showCode ? send.substring(13).trim() : send.replace("Paired mobile", "Connected")));
         incoming.setText("PLAY   /   " + LinkService.playName + "\n" + play.replace("Paired mobile","Connected"));
+        if (wasActive) return;
+        sendLevel.reset();
+        playLevel.reset();
         scroll.scrollTo(0,0);
     }
 
     private final Runnable refresh = new Runnable() {
         @Override public void run() {
             render();
+            watchSaved();
             badge.postDelayed(this,300);
         }
     };
-    @Override protected void onResume() { super.onResume(); refresh.run(); }
-    @Override protected void onPause() { badge.removeCallbacks(refresh); super.onPause(); }
+    private final Runnable meters = new Runnable() {
+        @Override public void run() {
+            if (LinkService.active) {
+                long now = android.os.SystemClock.elapsedRealtime();
+                sendLevel.update(LinkService.takeSentPeak(),now);
+                playLevel.update(LinkService.takePlayedPeak(),now);
+            }
+            badge.postDelayed(this,50);
+        }
+    };
+    @Override protected void onResume() {
+        super.onResume();
+        if (!LinkService.active) LocalMute.recover(this);
+        refresh.run();
+        meters.run();
+    }
+    @Override protected void onPause() {
+        badge.removeCallbacks(refresh);
+        badge.removeCallbacks(meters);
+        closeDirectory();
+        super.onPause();
+    }
     @Override protected void onSaveInstanceState(Bundle state) {
         super.onSaveInstanceState(state);
         state.putParcelable("pending",pending);
@@ -368,12 +539,12 @@ public final class MainActivity extends Activity {
     }
     @Override public void onRequestPermissionsResult(int request, String[] permissions, int[] results) {
         if (pending != null && request == 1 && results.length > 0 && results[0] == PackageManager.PERMISSION_GRANTED) consent();
-        else { pending = null; problem("Allow audio capture to share playback."); }
+        else { pending = null; ignoreCalls(); problem("Allow audio capture to share playback."); }
     }
     @Override protected void onActivityResult(int request, int result, Intent data) {
         if (pending != null && request == 2 && result == RESULT_OK && data != null) {
             pending.putExtra("token",data);
             launch();
-        } else { pending = null; problem("Sharing cancelled. No audio was sent."); }
+        } else { pending = null; ignoreCalls(); problem("Sharing cancelled. No audio was sent."); }
     }
 }

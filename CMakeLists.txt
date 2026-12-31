@@ -109,6 +109,7 @@ if(SHATTER_PLATFORM STREQUAL "LINUX")
         src/backend/pipewire/virtual_devices.cpp
         src/backend/pipewire/device_links.cpp
         src/backend/pipewire/peer_channels.cpp
+        src/backend/pipewire/saved_links.cpp
         src/backend/pulseaudio/pulseaudio_backend.cpp
         src/backend/pulseaudio/pulseaudio_client.cpp
     )
@@ -222,7 +223,8 @@ if(BUILD_TESTING)
             COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/tests/unit/cli-no-audio.sh" "$<TARGET_FILE:shatter>")
     endif()
     if(SHATTER_PLATFORM STREQUAL "LINUX")
-        add_executable(pipewire_identity_test tests/unit/pipewire-identity.cpp tests/unit/device-link.cpp)
+        add_executable(pipewire_identity_test tests/unit/pipewire-identity.cpp tests/unit/device-link.cpp
+            src/backend/pipewire/saved_links.cpp)
         target_include_directories(pipewire_identity_test PRIVATE src)
         target_link_libraries(pipewire_identity_test PRIVATE OpenSSL::Crypto GTest::gtest_main PkgConfig::PIPEWIRE)
         add_test(NAME pipewire_identity COMMAND pipewire_identity_test)
@@ -376,6 +378,17 @@ if(BUILD_TESTING)
         add_test(NAME device_link_loopback
             COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/app-playback-routing.sh"
                 "$<TARGET_FILE:shatter>" "$<TARGET_FILE:pipewire_test_input>" link "$<TARGET_FILE:paired_return>")
+        add_test(NAME device_send_routing
+            COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/app-playback-routing.sh"
+                "$<TARGET_FILE:shatter>" "$<TARGET_FILE:pipewire_test_input>" send)
+        add_executable(saved_device tests/integration/saved-device.cpp)
+        target_compile_features(saved_device PRIVATE cxx_std_20)
+        target_link_libraries(saved_device PRIVATE OpenSSL::Crypto Threads::Threads)
+        add_test(NAME device_link_saved
+            COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/app-playback-routing.sh"
+                "$<TARGET_FILE:shatter>" "$<TARGET_FILE:pipewire_test_input>" saved "$<TARGET_FILE:saved_device>")
+        set_tests_properties(device_link_saved PROPERTIES TIMEOUT 60 RUN_SERIAL TRUE)
+        set_tests_properties(device_send_routing PROPERTIES TIMEOUT 90 RUN_SERIAL TRUE)
         set_tests_properties(device_link_loopback PROPERTIES TIMEOUT 45 RUN_SERIAL TRUE SKIP_RETURN_CODE 77)
         add_test(
             NAME microphone_capture_routing

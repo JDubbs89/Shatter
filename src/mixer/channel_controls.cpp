@@ -315,7 +315,7 @@ RoutingSnapshot ChannelControls::routing_snapshot_locked() const
         if (channel.in_use) input("capture", channel, channel.selector_id);
     for (const auto& output : records(state_.outputs)) {
         if (!output.in_use) continue;
-        const char* kind = output.capture_source ? "virtual mic" :
+        const char* kind = output.link_send ? "device link" : output.capture_source ? "virtual mic" :
             output.identity == "shatter.speakers" ? "default" : "playback";
         nodes.push_back({"output", output.identity, output.name, kind, {}, {}});
     }
@@ -377,6 +377,7 @@ std::vector<ChannelSnapshot> ChannelControls::channel_snapshot(std::string_view 
     for (const auto& output : records(state_.outputs)) {
         if (!output.in_use || !matches({output.name, output.identity})) continue;
         append("output", output, output.identity, output.meter.reading());
+        if (output.link_send) rows.back().link_kind = "device link";
     }
 
     return rows;

@@ -133,6 +133,19 @@ bool PipeWireBackend::start(std::string& error)
         return false;
     }
 
+    open_directory();
+    link_timer_ = pw_loop_add_timer(pw_main_loop_get_loop(main_loop_), [](void* data, std::uint64_t) {
+        auto& backend = *static_cast<PipeWireBackend*>(data);
+        // Loading a module runs the loop, which can fire this timer again.
+        if (backend.servicing_links_) return;
+        backend.servicing_links_ = true;
+        try { backend.service_links(); }
+        catch (const std::exception&) {} // Try again on the next tick.
+        backend.servicing_links_ = false;
+    }, this);
+    timespec link_interval{0, 200000000};
+    if (link_timer_)
+        pw_loop_update_timer(pw_main_loop_get_loop(main_loop_), link_timer_, &link_interval, &link_interval, false);
     loop_thread_ = std::thread(&PipeWireBackend::run_loop, this);
     std::unique_lock lock(state_mutex_);
     const bool ready = state_changed_.wait_for(lock, std::chrono::seconds(5), [this] {
@@ -962,7 +975,13 @@ void PipeWireBackend::cleanup()
         pw_loop_destroy_source(pw_main_loop_get_loop(main_loop_),peer_timer_);
         peer_timer_ = nullptr;
     }
+    if (link_timer_) {
+        pw_loop_destroy_source(pw_main_loop_get_loop(main_loop_), link_timer_);
+        link_timer_ = nullptr;
+    }
+    directory_.reset();
     device_links_.clear();
+    saved_links_.reset();
     browser_.reset();
     release_metadata();
     if (registry_ != nullptr) {

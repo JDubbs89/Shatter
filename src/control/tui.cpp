@@ -1,7 +1,7 @@
 #include "control/tui.hpp"
-#include "../../companions/offer.hpp"
 #include "control/tui_routes.hpp"
 #include "control/tui_peers.hpp"
+#include "control/tui_devices.hpp"
 #include "control/platform/terminal.hpp"
 #include "control/platform/bluetooth.hpp"
 #include "mixer/channel_snapshot.hpp"
@@ -25,14 +25,15 @@ using mixer::ChannelSnapshot;
 using mixer::presentation::fit_column;
 using mixer::presentation::wrap_text;
 using platform::BluetoothMode;
-constexpr std::string_view tabs[]{"Mixer", "Inputs", "Outputs", "Health",
-#ifndef _WIN32
-    "Settings", "Links",
+#ifdef _WIN32
+constexpr std::string_view tabs[]{"Mixer", "Inputs", "Outputs", "Health"};
+constexpr int devices_tab = -1, health_tab = 3, settings_tab = -1;
+#else
+constexpr std::string_view tabs[]{"Mixer", "Inputs", "Outputs", "Devices", "Health", "Settings"};
+constexpr int devices_tab = 3, health_tab = 4, settings_tab = 5;
 #endif
-};
 constexpr int tab_count = std::size(tabs);
-constexpr int settings_tab = 4;
-constexpr int links_tab = 5;
+constexpr bool has_devices = devices_tab > 0;
 constexpr auto cyan = "\033[1;36m";
 constexpr auto dim = "\033[90m";
 constexpr auto reset = "\033[0m";
@@ -58,15 +59,13 @@ std::string highlight_link(std::string row)
     return row;
 }
 
-enum class Prompt { none, create, rename, remove, receive, transmit, peer, disconnect };
+enum class Prompt { none, create, rename, remove, receive, transmit, peer, forget };
 
 struct View {
     int tab = 0;
     int selected = 0;
     int top = 0;
-    bool scanning = false;
     bool encrypt = false;
-    int choice_link = 0;
     std::string offer;
     bool connected = false;
     bool ready = false;
@@ -107,58 +106,82 @@ struct View {
     Prompt prompt = Prompt::none;
     std::string text, edit_scope, edit_id, edit_name;
     bool virtual_mic = false;
-    std::string restore_id, restore_scope, select_new, select_link;
-    Clock::time_point link_deadline{};
+    std::string restore_id, restore_scope, select_new;
+    // A device channel to open in Inputs or Outputs, which can appear a moment
+    // after the session. In Devices, the session to select.
+    std::string open_channel, select_session;
+    Clock::time_point open_deadline{};
 
     bool link_prompt() const {
         return prompt == Prompt::transmit || prompt == Prompt::receive ||
-               prompt == Prompt::peer || prompt == Prompt::disconnect;
+               prompt == Prompt::peer;
     }
     bool routing() const { return browsing || panel.editing(); }
     std::string backend, show, notice;
     std::vector<ChannelSnapshot> channels;
     std::vector<std::string> lines;
 
-    struct LinkRow { std::string name; bool peer; };
-    std::vector<LinkRow> links;
-    std::vector<int> link_owner; // Session shown on each wrapped line.
-    int link_selected = 0;
+    DevicePanel devices;
     PeerPanel peer;
 
     void open_peer(std::string name)
     {
-        tab = links_tab;
+        tab = devices_tab;
         top = 0;
-        scanning = browsing = table = false;
+        browsing = table = false;
         panel.close();
         peer.show(std::move(name));
     }
 
-    void update_links(const std::string& reply, int width)
+    void show_session(std::string name)
     {
-        const auto prior = link_selected < static_cast<int>(links.size()) ? links[link_selected].name : "";
-        links.clear();
-        link_owner.clear();
-        std::istringstream sessions(reply);
-        std::string line;
-        while (std::getline(sessions, line)) {
-            std::istringstream fields(line);
-            std::string kind, name;
-            fields >> kind >> name;
-            int owner = -1;
-            if (kind == "Peer" || kind == "Receive" || kind == "Send") {
-                line.replace(0, kind.size(), kind == "Peer" ? "[P2P]" : kind == "Send" ? "[SEND]" : "[PLAY]");
-                owner = static_cast<int>(links.size());
-                if (name == prior) link_selected = owner;
-                links.push_back({name, kind == "Peer"});
-            }
-            std::istringstream wrapped(wrap_text(line, width - (owner < 0 ? 0 : 2)));
-            while (std::getline(wrapped, line)) {
-                lines.push_back(clean(line));
-                link_owner.push_back(owner);
-            }
+        tab = devices_tab;
+        top = 0;
+        browsing = table = false;
+        panel.close();
+        select_session = std::move(name);
+    }
+
+    // Enter does the one useful thing for the selected device.
+    void open_device(const TuiRequest& request)
+    {
+        const auto* row = devices.current();
+        if (!row) return;
+        if (row->type == DeviceRow::Type::offer) {
+            offer = row->id;
+            prompt = Prompt::receive;
+            text.clear();
+        } else if (row->type == DeviceRow::Type::saved) {
+            const auto name = row->name;
+            const auto target = clean(row->device);
+            const bool console = row->peer();
+            if (!send(request, "LINK open " + row->id, "Calling " + target)) return;
+            if (console) open_peer(name);
+            else show_session(name);
+        } else if (row->phase == "failed") {
+            send(request, "LINK stop " + row->name, "");
+        } else if (row->peer()) {
+            open_peer(row->name);
+        } else if (row->phase == "paired") {
+            tab = row->kind == "send" ? 2 : 1;
+            table = false;
+            open_channel = row->name;
+            open_deadline = Clock::now() + 3s;
+        } else notice = "Waiting for the other device";
+    }
+
+    void remove_device(const TuiRequest& request)
+    {
+        const auto* row = devices.current();
+        if (!row || row->type == DeviceRow::Type::offer) return;
+        if (row->type == DeviceRow::Type::session) {
+            send(request, "LINK stop " + row->name, "Stopped " + row->name);
+            return;
         }
-        link_selected = std::clamp(link_selected, 0, std::max(0, static_cast<int>(links.size()) - 1));
+        edit_id = row->id;
+        edit_name = row->device + " / " + row->name;
+        prompt = Prompt::forget;
+        text.clear();
     }
 
     void peer_key(const TuiRequest& request, int key)
@@ -166,8 +189,7 @@ struct View {
         const auto* row = peer.current();
         if (key == 27) peer = {};
         else if (key == 'x' || key == 'X') {
-            text = peer.name;
-            prompt = Prompt::disconnect;
+            if (send(request, "LINK stop " + peer.name, "Stopped " + peer.name)) peer = {};
         } else if (!row) return;
         else if (key == ' ' || key == '\r' || key == '\n') {
             if (row->remote) { notice = "Route this channel from Inputs"; return; }
@@ -179,6 +201,18 @@ struct View {
             if (command.empty()) notice = row->remote ? "The peer allows listening only" : "Adjust your channels in Mixer";
             else send(request, command, "Requested change");
         }
+    }
+
+    static int section_rank(const ChannelSnapshot& c)
+    {
+        const bool device = !link_badge(c.link_kind, c.scope).empty();
+        return c.scope == "output" ? device ? 4 : 3 : device ? 2 : c.scope == "capture" ? 1 : 0;
+    }
+    static std::string section(const ChannelSnapshot& c)
+    {
+        constexpr std::string_view names[]{"Apps", "Microphones and line inputs", "From other devices",
+                                           "Outputs", "To other devices"};
+        return std::string(names[section_rank(c)]);
     }
 
     void update_mixer(const std::string& reply)
@@ -207,6 +241,9 @@ struct View {
             lines.push_back(backend == "pipewire" ? "No channels yet. Start playback to see levels."
                                                   : "Live mixing requires PipeWire. Try Inputs, Outputs or Health.");
         }
+        std::stable_sort(fresh.begin(), fresh.end(), [](const auto& a, const auto& b) {
+            return section_rank(a) < section_rank(b);
+        });
         // Follow channel identity when hotplug or stream churn changes row order.
         if (selected < static_cast<int>(channels.size())) {
             const auto& prior = channels[selected];
@@ -224,13 +261,29 @@ struct View {
         std::string reply;
         browsing = false;
         if (tab == settings_tab) return;
-        if (tab == links_tab && peer.open()) {
+        if (tab == devices_tab && peer.open()) {
             reply = request("LINK channels " + peer.name);
             if (peer.update(reply)) { connected = true; return; }
             notice = reply.empty() ? "Engine offline" : clean(reply);
             peer = {};
         }
-        if (!scanning && (panel.editing() || (!table && (tab == 1 || tab == 2)))) {
+        if (tab == devices_tab) {
+            reply = request("LINK overview");
+            lines.clear();
+            if (devices.update(reply, select_session)) {
+                if (!connected) notice.clear();
+                connected = true;
+                select_session.clear();
+                return;
+            }
+            devices = {};
+            if (reply.starts_with("ERR ")) {
+                connected = true;
+                lines = {"This engine cannot show devices.", "Restart it to use the updated version."};
+                if (reply.find("Device link") != std::string::npos) lines = {clean(reply.substr(4))};
+                return;
+            }
+        } else if (panel.editing() || (!table && (tab == 1 || tab == 2))) {
             reply = request("ROUTING-LEVELS");
             if (reply.starts_with("ERR ")) reply = request("ROUTING");
             if (panel.update(reply, tab)) {
@@ -241,17 +294,16 @@ struct View {
                         if (panel.items[i].scope == "output" && panel.items[i].name == select_new) panel.selected = i;
                     select_new.clear();
                 }
-                // The send node can arrive one or two refreshes after module creation.
-                if (!select_link.empty() && !panel.editing()) {
-                    for (int i = 0; i < static_cast<int>(panel.items.size()); ++i) {
-                        const auto& item = panel.items[i];
-                        if (item.scope == (tab == 1 ? "app" : "device") && item.name == select_link) {
-                            panel.selected = i;
-                            select_link.clear();
+                if (!open_channel.empty() && !panel.editing()) {
+                    for (const auto& item : panel.items)
+                        if ((tab == 1 ? item.scope == "app" : item.scope == "output" || item.scope == "device") &&
+                            item.name == open_channel) {
+                            panel.open(item.scope, item.id);
+                            open_channel.clear();
+                            panel.update(reply, tab);
                             break;
                         }
-                    }
-                    if (Clock::now() >= link_deadline) select_link.clear();
+                    if (Clock::now() >= open_deadline) open_channel.clear();
                 }
                 if (!restore_id.empty()) {
                     for (int i = 0; i < static_cast<int>(panel.items.size()); ++i)
@@ -265,8 +317,8 @@ struct View {
             panel.close();
         }
         if (tab == 0) reply = request("MIXER");
-        else if (tab == links_tab || scanning) reply = request(scanning ? "LINK browse" : "LINK list");
-        else if (tab == 3) {
+        else if (tab == devices_tab) reply.clear();
+        else if (tab == health_tab) {
             reply = request("STATUS");
             if (!reply.empty()) reply += "\n" + request("HEALTH");
         } else reply = request(std::string(tab == 1 ? "LIST-IN " : "LIST-OUT ") + std::to_string(width));
@@ -276,13 +328,9 @@ struct View {
         lines.clear();
         if (tab == 0) update_mixer(reply);
         else {
-            if (tab == links_tab && !scanning) update_links(reply, width);
-            else {
-                std::istringstream text(scanning ? reply : wrap_text(reply, width));
-                std::string line;
-                while (std::getline(text, line)) lines.push_back(clean(line));
-            }
-            if (scanning) choice_link = std::clamp(choice_link, 0, std::max(0,int(lines.size())-1));
+            std::istringstream text(wrap_text(reply, width));
+            std::string line;
+            while (std::getline(text, line)) lines.push_back(clean(line));
         }
         if (!connected) {
             channels.clear();
@@ -358,11 +406,16 @@ struct View {
     void edit(const TuiRequest& request, int key)
     {
         notice.clear();
-        if (key == 27 || (prompt == Prompt::remove && (key == 'n' || key == 'N' || key == 'q'))) {
+        if (key == 27 || ((prompt == Prompt::remove || prompt == Prompt::forget) && (key == 'n' || key == 'N' || key == 'q'))) {
             prompt = Prompt::none;
             return;
         }
         std::ostringstream command;
+        if (prompt == Prompt::forget) {
+            if ((key == 'y' || key == 'Y') && send(request, "LINK forget " + edit_id, "Forgot " + clean(edit_name)))
+                prompt = Prompt::none;
+            return;
+        }
         if (prompt == Prompt::remove) {
             if (key != 'y' && key != 'Y') return;
             command << "OUTPUT-DELETE " << std::quoted(edit_name);
@@ -390,25 +443,16 @@ struct View {
             notice = "Enter a name";
             return;
         } else if (link_prompt()) {
-            const auto action = prompt == Prompt::disconnect ? "stop " :
-                                prompt == Prompt::receive ? "receive " : prompt == Prompt::peer ? "peer " : "send ";
+            const auto action = prompt == Prompt::receive ? "receive " : prompt == Prompt::peer ? "peer " : "send ";
             const auto reply = request(std::string("LINK ") + action +
                 (prompt == Prompt::receive ? offer + " " : "") + text +
-                (encrypt && (prompt == Prompt::peer || prompt == Prompt::transmit) ? " --encrypt" : ""));
+                (encrypt && prompt != Prompt::receive ? " --encrypt" : ""));
             if (reply.starts_with("OK ")) {
-                const bool console = prompt == Prompt::peer ||
-                    (prompt == Prompt::receive && shatter::link::peer_offer(offer));
-                if (prompt == Prompt::disconnect) peer = {};
-                if (console) open_peer(prompt == Prompt::receive ? offer.substr(0,offer.find('@')) : text);
-                else if (tab != links_tab) {
-                    table = false;
-                    link_deadline = Clock::now()+3s;
-                    select_link = prompt == Prompt::receive ? offer.substr(0,offer.find('@')) : text;
-                }
+                const auto name = prompt == Prompt::receive ? offer.substr(0,offer.find('@')) : text;
+                // The pairing code stays on screen there until the other device joins.
+                if (prompt == Prompt::peer || (prompt == Prompt::receive && shatter::link::peer_offer(offer))) open_peer(name);
+                else show_session(name);
                 prompt = Prompt::none;
-                notice = console || (tab == links_tab && reply.starts_with("OK Code ")) ? "" : clean(reply.substr(3));
-                scanning = false;
-                top = 0;
             } else notice = reply.empty() ? "Engine offline" : clean(reply);
             text.clear();
             return;
@@ -527,17 +571,19 @@ std::string peer_row(const PeerRow& row, int width, bool selected)
     return highlight_link(std::move(text));
 }
 
-constexpr std::array<std::string_view, 22> shortcuts{
+constexpr auto shortcuts = std::to_array<std::string_view>({
     "% | #       Peak below / above -18 dBFS", "+/- / 0     Adjust / reset active send",
     "Enter / R   Open routes", "Space       Toggle a route", "Esc         Back or cancel",
     "N           Create output", "Tab         Change type while naming",
     "X           Delete named output", "E           Rename app or stream",
     "M           Mute / unmute", "0           Reset gain to 0 dB", "+ / -       Gain by 1 dB",
-    tab_count == 6 ? "5 Settings  6 Device links" : "Tab / 1-4   Change view", "V           Table on Inputs / Outputs",
-    tab_count == 6 ? "L           Link input / output   P peer" : "Enter       Edit selected channel",
-    "[PLAY] incoming   [SEND] outgoing   [P2P] peer",
+    has_devices ? "Tab / 1-6   Change view" : "Tab / 1-4   Change view", "V           Table on Inputs / Outputs",
+    has_devices ? "L           Add a device from Inputs or Outputs" : "Enter       Edit selected channel",
+    has_devices ? "S / P       In Devices, send to a device / pair a console" : "[x]         Connected route",
+    has_devices ? "X           In Devices, stop or forget" : "[-]         Fixed route",
+    "[PLAY] incoming   [SEND] outgoing   [P2P] console",
     "Up / Down   Select or scroll", "PgUp/PgDn   Scroll a page", "Home/End    First or last",
-    "S           Start offline engine", "?           Toggle this help", "Q           Quit, keep audio running"};
+    "S           Start offline engine", "?           Toggle this help", "Q           Quit, keep audio running"});
 
 // Position every line explicitly so redraws never scroll the terminal.
 void draw(View& v, int width, int height)
@@ -564,23 +610,32 @@ void draw(View& v, int width, int height)
         line(2, nav);
         const bool settings = !v.help && v.tab == settings_tab;
         const bool routes = !v.help && v.routing();
-        const bool peering = !v.help && v.tab == links_tab && v.peer.open();
-        const bool linking = !v.help && !peering && !v.scanning && v.tab == links_tab && !v.links.empty();
+        const bool peering = !v.help && v.tab == devices_tab && v.peer.open();
+        const bool linking = !v.help && !peering && v.tab == devices_tab && v.connected && v.lines.empty();
         const bool mixing = !routes && !v.help && v.tab == 0 && !v.channels.empty();
         const int rows = height - 5;
-        const int count = static_cast<int>(v.help ? shortcuts.size() : routes ? v.panel.items.size() :
+        const int items = static_cast<int>(v.help ? shortcuts.size() : routes ? v.panel.items.size() : linking ? v.devices.rows.size() :
                                            peering ? v.peer.rows.size() : mixing ? v.channels.size() : v.lines.size());
-        int& top = v.help ? v.help_top : routes ? v.panel.top : peering ? v.peer.top : v.top;
-        const int selected = v.scanning ? v.choice_link : peering ? v.peer.selected : routes ? v.panel.selected : v.selected;
-        if (linking) {
-            // Keep every wrapped line of the selected session on screen.
-            const auto first = std::find(v.link_owner.begin(), v.link_owner.end(), v.link_selected);
-            const auto last = std::find(first, v.link_owner.end(), v.link_selected + 1);
-            top = std::clamp(top, static_cast<int>(last - v.link_owner.begin()) - rows,
-                             std::max(static_cast<int>(first - v.link_owner.begin()),
-                                      static_cast<int>(last - v.link_owner.begin()) - rows));
+        const int selected = linking ? v.devices.selected : peering ? v.peer.selected : routes ? v.panel.selected : v.selected;
+        const auto section = [&](int i) {
+            return mixing ? View::section(v.channels[i]) : routes ? v.panel.items[i].section : linking ? v.devices.rows[i].section() :
+                peering ? std::string(v.peer.rows[i].remote ? "Shared with you" : "Your channels") : std::string();
+        };
+        // Screen lines: an item, or -1 for the heading above the next item.
+        std::vector<int> layout;
+        const bool headings = rows >= 8 && items && (linking || peering || section(0) != section(items - 1));
+        int selected_line = 0;
+        for (int i = 0; i < items; ++i) {
+            if (headings && (!i || section(i) != section(i - 1))) layout.push_back(-1);
+            if (i == selected) selected_line = static_cast<int>(layout.size());
+            layout.push_back(i);
         }
-        if (mixing || routes || peering || (v.scanning && !v.help)) top = std::clamp(top, selected - rows + 1, selected);
+        const int count = static_cast<int>(layout.size());
+        int& top = v.help ? v.help_top : routes ? v.panel.top : linking ? v.devices.top : peering ? v.peer.top : v.top;
+        if (mixing || routes || peering || linking) {
+            const int first = selected_line && layout[selected_line - 1] < 0 ? selected_line - 1 : selected_line;
+            top = std::clamp(top, selected_line - rows + 1, first);
+        }
         top = std::clamp(top, 0, std::max(0, count - rows));
         if (settings) {
             line(3, std::string(cyan) + "Bluetooth playback");
@@ -602,13 +657,16 @@ void draw(View& v, int width, int height)
             if (v.help) line(3, std::string(cyan) + "Keyboard shortcuts");
             else if (routes) line(3, std::string(cyan) + fit_column(clean(v.panel.title), width));
             else if (peering) line(3, std::string(cyan) + fit_column("Sharing with " + v.peer.name, width));
-            else if (v.tab == links_tab || v.scanning) line(3, std::string(cyan) + (v.scanning ? "LAN broadcasts" : "Device links"));
+            else if (v.tab == devices_tab) line(3, std::string(cyan) + "Other devices");
             else if (mixing) line(3, std::string(dim) + mixer_row(nullptr, width, false));
             else line(3, std::string(dim) + std::string(width, '-'));
             for (int i = 0; i < rows; ++i) {
-                const int index = top + i;
+                const int at = top + i;
                 std::string content;
-                if (index < count) {
+                if (at < count && layout[at] < 0) {
+                    content = dim + fit_column(section(layout[at + 1]), width);
+                } else if (at < count) {
+                    const int index = layout[at];
                     if (v.help) content = fit_column(shortcuts[index], width);
                     else if (peering) content = peer_row(v.peer.rows[index], width, index == selected);
                     else if (mixing) content = mixer_row(&v.channels[index], width, index == selected);
@@ -622,25 +680,21 @@ void draw(View& v, int width, int height)
                                                    label_width, item.level);
                         }
                         content = highlight_link(std::move(content));
-                    } else if (v.scanning && shatter::link::valid_offer(v.lines[index])) {
-                        const auto& id = v.lines[index];
-                        content = index == selected ? "\033[1;7m> " : "  ";
-                        content += fit_column(std::string(shatter::link::encrypted_offer(id) ? "AES " : "") +
-                            (shatter::link::peer_offer(id) ? "[P2P] " : "[SEND] ") +
-                            id.substr(0,id.find('@')) + "  " + id.substr(id.size()-6), width-2);
-                    } else if (linking && v.link_owner[index] >= 0) {
-                        content = (v.link_owner[index] == v.link_selected ? "\033[1;7m> " : "  ") +
-                            fit_column(v.lines[index], width - 2);
+                    } else if (linking) {
+                        content = highlight_link(device_row(v.devices.rows[index], width, index == selected));
                     } else content = fit_column(v.lines[index], width);
                 } else if (peering && !count && i < 3) {
                     const std::string hints[]{v.peer.paired ? "No channels to share yet" :
-                        v.peer.status.empty() ? "Connecting" : v.peer.status, "",
+                        v.peer.status.empty() ? "Connecting" : group_code(v.peer.status), "",
                         v.peer.paired ? "Start playback or add an output." : "Channels appear here after pairing."};
                     content = fit_column(clean(hints[i]), width);
+                } else if (linking && !count && i < 5) {
+                    constexpr std::string_view hints[]{"No devices yet", "",
+                        "S   Send audio to a phone, PC or console", "P   Pair another console and share channels",
+                        "    Devices that start sharing appear here"};
+                    content = fit_column(hints[i], width);
                 } else if (routes && !count && i == 0)
                     content = fit_column(v.panel.focus_scope == "device" ? "N  Create a playback mix" : "No channels available",width);
-                if (!v.help && !routes && !peering && (v.scanning || v.tab == links_tab))
-                    content = highlight_link(std::move(content));
                 line(4 + i, content);
             }
         }
@@ -655,21 +709,20 @@ void draw(View& v, int width, int height)
             info = "Press ? or Esc to return";
             keys = "Up/Down scroll   Q quit";
         } else if (v.prompt != Prompt::none) {
-            const bool remove = v.prompt == Prompt::remove;
+            const bool forget = v.prompt == Prompt::forget;
+            const bool remove = v.prompt == Prompt::remove || forget;
             const bool create = v.prompt == Prompt::create;
             const bool link = v.link_prompt();
             const bool sharing = v.prompt == Prompt::transmit || v.prompt == Prompt::peer;
-            const bool stop = v.prompt == Prompt::disconnect;
-            const std::string heading = link ? (stop ? "Stop device link" :
-                v.prompt == Prompt::peer ? "Link another console" :
-                v.prompt == Prompt::receive ? "Receive from device" : "Send to device") : remove ? "Delete " + clean(v.edit_name) + "?" :
+            const std::string heading = link ? (v.prompt == Prompt::peer ? "Link another console" :
+                v.prompt == Prompt::receive ? "Receive from device" : "Send to device") : remove ? (forget ? "Forget " : "Delete ") + clean(v.edit_name) + "?" :
                 create ? (v.virtual_mic ? "New virtual mic" : "New playback output") :
                 "Rename " + clean(v.edit_name);
             line(3, std::string(remove ? "\033[1;31m" : cyan) + fit_column(heading, width));
             for (int i = 4; i < height - 1; ++i) line(i, "");
             if (remove) {
-                line(4, fit_column("All sends to this output will be removed.", width));
-                line(5, fit_column("This cannot be undone.", width));
+                line(4, fit_column(forget ? "It needs a new pairing code to connect again." : "All sends to this output will be removed.", width));
+                line(5, fit_column(forget ? "Your channel routes stay." : "This cannot be undone.", width));
             } else {
                 if (create)
                     line(4, v.virtual_mic ? "  Playback   \033[7m Virtual mic " : "\033[7m Playback \033[0m   Virtual mic");
@@ -677,7 +730,8 @@ void draw(View& v, int width, int height)
                 else if (link) line(4, v.prompt == Prompt::receive ? "8-digit code for " + v.offer.substr(0,v.offer.find('@')) : "Channel name");
                 else line(4, fit_column(clean(v.edit_id), width));
                 // Keep the insertion point visible for names longer than the window.
-                const std::string visible = v.prompt == Prompt::receive ? std::string(v.text.size(), '*') : v.text;
+                std::string visible = v.prompt == Prompt::receive ? std::string(v.text.size(), '*') : v.text;
+                if (v.prompt == Prompt::receive && visible.size() > 4) visible.insert(4, " ");
                 std::string_view tail(visible);
                 while (fit_column(tail, width - 9) != tail) {
                     tail.remove_prefix(1);
@@ -685,20 +739,16 @@ void draw(View& v, int width, int height)
                 }
                 line(5, (link ? "> " : "Name   ") + std::string(tail) + "_");
             }
-            if (info.empty() && link) info = stop ? "Enter the exact link name" :
-                v.prompt == Prompt::receive ? (shatter::link::encrypted_offer(v.offer) ? "Encrypted link" : "Unencrypted link") :
-                "Advertise for two minutes";
-            if (info.empty()) info = remove ? "Delete this output?" : !create ? "Type a new display name" :
+            if (info.empty() && link) info = v.prompt == Prompt::receive ? (shatter::link::encrypted_offer(v.offer) ? "Encrypted link" : "Unencrypted link") :
+                "A code appears next. You only need it once.";
+            if (info.empty()) info = remove ? forget ? "Forget this device?" : "Delete this output?" : !create ? "Type a new display name" :
                 v.virtual_mic ? "Select as a microphone in a recording app" : "Route to speakers or headphones";
-            keys = sharing ? "Tab encrypt  Enter OK  Esc" : remove ? "Y delete   N cancel" : create ?
+            keys = v.prompt == Prompt::receive ? "Enter pair   Esc cancel" : sharing ? "Tab encrypt  Enter OK  Esc" : remove ? (forget ? "Y forget   N cancel" : "Y delete   N cancel") : create ?
                 "Tab type  Enter OK  Esc cancel" : "Enter save   Esc cancel";
-        } else if (v.scanning) {
-            if (info.empty()) info = "Select the sender or peer";
-            keys = "Up/Down  Enter pair  Esc back";
         } else if (peering) {
             const auto* row = v.peer.current();
             if (info.empty()) info = !row ? v.peer.paired ? "Paired" : "Nothing is shared until you choose it" :
-                !v.peer.status.empty() ? clean(v.peer.status) :
+                !v.peer.status.empty() ? group_code(clean(v.peer.status)) :
                 row->remote ? row->access == "edit" ? "You can route this and change its gain and mute" :
                                                       "You can listen to and route this" :
                 row->access == "edit" ? "Peer can route this and change its gain and mute" :
@@ -707,43 +757,34 @@ void draw(View& v, int width, int height)
                 (row->access != "edit" ? "2 Inputs to route   X stop link   Esc" :
                  width >= 54 ? "+/- gain   M mute   2 Inputs to route   X stop   Esc" : "+/- gain  M mute  X stop  Esc") :
                 width >= 54 ? "Space private / listen / edit   X stop link   Esc back" : "Space access  X stop  Esc";
-        } else if (v.tab == links_tab && v.connected) {
-            if (v.lines.size() == 1 && v.lines.front().starts_with("No device links")) {
-                if (height >= 9) line(6, fit_column("I   Bring phone or PC audio into Mixer", width));
-                if (height >= 10) line(7, fit_column("O   Add a destination in Outputs", width));
-                if (height >= 11) line(8, fit_column("P   Pair two consoles, then pick channels", width));
-            }
-            if (info.empty()) info = !v.links.empty() && v.links[v.link_selected].peer ?
-                "Enter to choose shared channels" : "Trusted LAN   Tab to encrypt when sharing";
-            keys = width >= 50 ? "I browse   O send   P peer   X stop   Tab views" : "I LAN O out  P peer  X stop";
+        } else if (linking) {
+            const auto* row = v.devices.current();
+            if (info.empty()) info = row ? clean(row->hint()) : "Searching the local network";
+            const auto type = row ? row->type : DeviceRow::Type::offer;
+            const std::string enter = !row ? "" : type == DeviceRow::Type::offer ? "Enter pair   " :
+                type == DeviceRow::Type::saved ? "Enter connect   X forget   " : "Enter open   X stop   ";
+            keys = enter + (width >= 60 ? "S send to device   P pair console" : "S send  P pair");
         } else if (routes) {
-            if (info.empty() && count) info = std::format("{}/{}  {}", selected + 1, count,
+            if (info.empty() && count) info = std::format("{}/{}  {}", selected + 1, items,
                                                         clean(v.panel.items[selected].detail));
             if (v.panel.editing() && count && !v.panel.items[selected].level.empty())
                 keys = width >= 49 ? "+/- send   0 reset   Space disconnect   Esc back" : "+/- send  0 reset  Space  Esc";
             else if (v.panel.editing())
                 keys = width >= 54 ? "Space toggle   [x] on   [-] fixed   N new   Esc back" : "Space toggle   Esc back   ?";
-            else if (count && v.panel.items[selected].scope == "device")
-                keys = width >= 52 ? "Enter mixes  N new mix  L send  P peer  6 manage links" : "Enter mixes  N new  6 links";
-            else if (tab_count == 6 && width >= 64) keys = v.tab == 2 ?
-                "Enter routes  L send  P peer  N new  X delete  V table  ? help" :
-                "Enter routes  L receive  P peer  E rename  V table  ? help";
-            else if (tab_count == 6) keys = v.tab == 2 ? "L send  P peer  N new  Enter" : "L receive  P peer  Enter";
             else if (width >= 64) keys = v.tab == 2 ?
-                "Enter routes   N new   X delete   V table   ? help   Q quit" :
-                "Enter routes   E rename   V table   ? help   Q quit";
+                std::string("Enter routes   N new   X delete   ") + (has_devices ? "L send to device   " : "") + "? help" :
+                std::string("Enter routes   E rename   ") + (has_devices ? "L add device   " : "") + "? help   Q quit";
+            else keys = v.tab == 2 ? "Enter routes  N new  L send  ?" : "Enter routes  E rename  ?";
         } else if (mixing) {
             const auto& c = v.channels[v.selected];
             if (info.empty()) {
                 const auto badge = link_badge(c.link_kind, c.scope);
-                info = std::format("{}/{}  {}  {}  {}", v.selected + 1, count,
+                info = std::format("{}/{}  {}  {}  {}", v.selected + 1, items,
                                    badge.empty() ? c.scope : badge + " " + c.scope, c.id, clean(c.name));
             }
         } else {
             if (info.empty() && count) info = std::format("{}-{} / {}", top + 1, std::min(count, top + rows), count);
             keys = v.table ? "V routes   Tab view   Q quit" : "Tab view   ? help   Q quit";
-            if (v.table && tab_count == 6 && v.connected)
-                keys = v.tab == 1 ? "V routes  L receive  P peer" : "V routes  L send  P peer";
         }
         line(height - 1, std::string(cyan) + fit_column(info, width));
         line(height, fit_column(keys, width));
@@ -808,7 +849,7 @@ int run_tui(const TuiRequest& request, const std::function<void()>& start)
         const bool navigate = numbered || key == '\t' || key == '[';
         if ((width < 30 || height < 8) && !numbered) continue;
         view.notice.clear();
-        view.select_link.clear();
+        view.open_channel.clear();
 #ifndef _WIN32
         if (view.tab == settings_tab && !view.help && !navigate && key != 27) {
             view.settings_key(key);
@@ -817,19 +858,17 @@ int run_tui(const TuiRequest& request, const std::function<void()>& start)
 #endif
         if (key == 'j' || key == 'k' || key == 'd' || key == 'u' || key == 'g' || key == 'G') {
             const bool mixer = !view.tab && !view.channels.empty();
-            const bool linking = view.tab == links_tab && !view.scanning && !view.links.empty();
+            const bool linking = view.tab == devices_tab;
             int& position = view.help ? view.help_top : view.routing() ? view.panel.selected :
-                            view.peer.open() ? view.peer.selected : linking ? view.link_selected :
-                            view.scanning ? view.choice_link : mixer ? view.selected : view.top;
+                            view.peer.open() ? view.peer.selected : linking ? view.devices.selected : mixer ? view.selected : view.top;
             const auto count = view.help ? shortcuts.size() : view.routing() ? view.panel.items.size() :
-                               view.peer.open() ? view.peer.rows.size() : linking ? view.links.size() : mixer ? view.channels.size() : view.lines.size();
+                               view.peer.open() ? view.peer.rows.size() : linking ? view.devices.rows.size() : mixer ? view.channels.size() : view.lines.size();
             const int last = std::max(0, static_cast<int>(count) - 1);
             const int step = key == 'd' || key == 'u' ? std::max(1, height - 5) : 1;
             position = key == 'g' ? 0 : key == 'G' ? last :
                 std::clamp(position + (key == 'k' || key == 'u' ? -step : step), 0, last);
         } else if (view.help) continue;
         else if (navigate || (view.tab == settings_tab && key == 27)) {
-            view.scanning = false;
             view.tab = key == 27 ? 0 : key == '\t' ? (view.tab + 1) % tab_count :
                        key == '[' ? (view.tab + tab_count - 1) % tab_count : key - '1';
             view.top = 0;
@@ -841,44 +880,29 @@ int run_tui(const TuiRequest& request, const std::function<void()>& start)
             if (view.tab == settings_tab) view.read_settings();
 #endif
             next = {};
-        } else if (tab_count == 6 && view.connected && !view.panel.editing() && !view.scanning &&
-                   (view.tab == 1 || view.tab == 2) && (key == 'l' || key == 'L' || key == 'p' || key == 'P')) {
-            view.encrypt = false;
-            view.text.clear();
-            if (key == 'p' || key == 'P') view.prompt = Prompt::peer;
-            else if (view.tab == 2) view.prompt = Prompt::transmit;
-            else {
-                view.scanning = true;
-                view.choice_link = view.top = 0;
+        } else if (has_devices && view.connected && !view.panel.editing() &&
+                   (view.tab == 1 || view.tab == 2) && (key == 'l' || key == 'L')) {
+            if (view.tab == 2) {
+                view.encrypt = false;
+                view.text.clear();
+                view.prompt = Prompt::transmit;
+            } else {
+                view.show_session({});
+                view.notice = "Choose a saved device or a nearby one";
                 next = {};
             }
         } else if (view.peer.open()) {
             view.peer_key(request, key);
             next = {};
-        } else if ((view.tab == links_tab || view.scanning) && view.connected) {
-            view.encrypt = false;
-            if (view.scanning) {
-                if (key == 27) { view.scanning = false; view.top = 0; next = {}; }
-                else if ((key == '\r' || key == '\n') && view.choice_link < int(view.lines.size()) &&
-                         shatter::link::valid_offer(view.lines[view.choice_link])) {
-                    view.offer = view.lines[view.choice_link];
-                    view.prompt = Prompt::receive;
-                }
-            } else if (key == 'i' || key == 'I') {
-                view.scanning = true;
-                view.top = view.choice_link = 0;
-                next = {};
-            }
-            else if ((key == '\r' || key == '\n' || key == ' ') && !view.links.empty()) {
-                const auto& link = view.links[view.link_selected];
-                if (link.peer) view.open_peer(link.name);
-                else view.notice = "Route this link from Inputs or Outputs";
-                next = {};
-            }
-            else if (key == 'o' || key == 'O') view.prompt = Prompt::transmit;
-            else if (key == 'p' || key == 'P') view.prompt = Prompt::peer;
-            else if (key == 'x' || key == 'X') view.prompt = Prompt::disconnect;
-            view.text.clear();
+        } else if (view.tab == devices_tab && view.connected) {
+            if (key == '\r' || key == '\n' || key == ' ') view.open_device(request);
+            else if (key == 'x' || key == 'X') view.remove_device(request);
+            else if (key == 's' || key == 'S' || key == 'p' || key == 'P') {
+                view.encrypt = false;
+                view.text.clear();
+                view.prompt = key == 'p' || key == 'P' ? Prompt::peer : Prompt::transmit;
+            } else if (key == 27) view.tab = 0;
+            next = {};
         } else if ((key == 27 || key == 'r' || key == 'R') && view.panel.editing()) {
             view.back();
             next = {};

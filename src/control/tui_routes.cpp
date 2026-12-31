@@ -11,7 +11,7 @@ namespace shatter::control {
 std::string link_badge(std::string_view kind, std::string_view scope)
 {
     if (kind == "peer link") return scope == "device" ? "[P2P OUT]" : "[P2P IN]";
-    if (kind == "device link") return scope == "device" ? "[SEND]" : "[PLAY]";
+    if (kind == "device link") return scope == "device" || scope == "output" ? "[SEND]" : "[PLAY]";
     return {};
 }
 
@@ -69,11 +69,42 @@ std::string toggle(const RouteNode& source, const RouteNode& target)
     return cmd.str();
 }
 
-std::string type_label(const RouteNode& node)
+bool linked(const RouteNode& node) { return !link_badge(node.kind, node.scope).empty(); }
+
+// The section already says what a row is. Badges and indentation show the rest.
+std::string row_label(const RouteNode& node)
 {
     const auto badge = link_badge(node.kind,node.scope);
-    if (badge.empty()) return node.kind;
-    return node.scope == "stream" ? badge + " stream" : badge;
+    return (badge.empty() ? "" : badge + " ") + (node.scope == "stream" && !node.parent.empty() ? "  " : "") + node.name;
+}
+
+std::string section_of(const RouteNode& node)
+{
+    if (node.scope == "app" || node.scope == "stream") return linked(node) ? "From other devices" : "Apps";
+    if (node.scope == "capture") return "Microphones and line inputs";
+    if (linked(node) || (node.kind == "offline" && node.name.starts_with("VBAN "))) return "To other devices";
+    if (node.scope == "output") return node.kind == "virtual mic" ? "Virtual microphones" : "Speakers and mixes";
+    return "Playback devices";
+}
+
+// Sections in a fixed order, with each playback stream under its app.
+std::vector<const RouteNode*> arrange(const RoutingSnapshot& nodes)
+{
+    std::vector<const RouteNode*> sorted;
+    const auto known = [&](const std::string& app) { return find(nodes,"app",app) != nullptr; };
+    for (const auto& n : nodes) {
+        if (n.scope == "stream" && known(n.parent)) continue;
+        sorted.push_back(&n);
+        if (n.scope != "app") continue;
+        for (const auto& s : nodes) if (s.scope == "stream" && s.parent == n.id) sorted.push_back(&s);
+    }
+    const auto rank = [](const RouteNode* n) {
+        constexpr std::string_view order[]{"Playback devices", "Speakers and mixes", "Virtual microphones", "To other devices",
+                                           "Apps", "Microphones and line inputs", "From other devices"};
+        return std::find(std::begin(order), std::end(order), section_of(*n)) - std::begin(order);
+    };
+    std::stable_sort(sorted.begin(), sorted.end(), [&](const auto* a, const auto* b) { return rank(a) < rank(b); });
+    return sorted;
 }
 
 RouteItem summary(const RoutingSnapshot& nodes, const RouteNode& node)
@@ -86,8 +117,20 @@ RouteItem summary(const RoutingSnapshot& nodes, const RouteNode& node)
             sends += mix.name;
         }
         if (sends.empty()) sends = "No playback mix";
-        return {node.scope, node.id, node.name, type_label(node) + "   " + node.name + "  <-  " + sends,
+        return {node.scope, node.id, node.name, row_label(node) + "  <-  " + sends,
                 "Enter to select playback mixes", {}};
+    }
+    if (node.scope == "output" && node.kind == "device link") {
+        for (const auto& input : nodes) {
+            if (input.scope == "output" || input.scope == "device" || !feeds(input,node.id)) continue;
+            if (!sends.empty()) sends += ", ";
+            sends += input.name;
+        }
+        if (sends.empty()) sends = "No channels";
+        for (const auto& id : node.targets)
+            if (const auto* to = find(nodes,"device",id); to && to->kind == "offline") sends += "   (offline)";
+        return {node.scope, node.id, node.name, row_label(node) + "  <-  " + sends,
+                "Enter to choose channels to send", {}};
     }
     for (const auto& id : node.targets) {
         const auto* to = find(nodes, node.scope == "output" ? "device" : "output", id);
@@ -104,7 +147,7 @@ RouteItem summary(const RoutingSnapshot& nodes, const RouteNode& node)
     }
     if (node.kind == "virtual mic") sends = "Select in recording app";
     if (sends.empty()) sends = "Not routed";
-    return {node.scope, node.id, node.name, type_label(node) + "   " + node.name + "  ->  " + sends,
+    return {node.scope, node.id, node.name, row_label(node) + "  ->  " + sends,
             node.id + "   " + sends, {}};
 }
 
@@ -126,9 +169,9 @@ RouteItem choice(const RoutingSnapshot& nodes, const RouteNode& focus, const Rou
             note = "via " + parent->name + (on ? " + direct" : " (direct off)");
     }
     if (command.empty()) mark = "[-] ";
-    const auto label = mark + (reverse ? "From " : "To ") + type_label(other) + "   " + other.name;
+    const auto label = mark + row_label(other);
     RouteItem item{other.scope, other.id, other.name, label + (note.empty() ? "" : "   " + note),
-            (note.empty() ? "" : note + "   ") + other.id, command};
+            (note.empty() ? "" : note + "   ") + (reverse ? "From " : "To ") + other.scope + "   " + other.id, command};
     if (on && !from.send_db.empty()) {
         const auto index = std::find(from.targets.begin(), from.targets.end(), to.id) - from.targets.begin();
         std::ostringstream selector;
@@ -165,33 +208,47 @@ bool RoutePanel::update(const std::string& reply, int tab)
     const auto* focus = find(nodes, focus_scope, focus_id);
     if (editing() && !focus) return false;
     std::vector<RouteItem> fresh;
+    const auto sorted = arrange(nodes);
+    const auto add = [&](const RouteNode& node, RouteItem item) {
+        item.section = section_of(node);
+        fresh.push_back(std::move(item));
+    };
     if (!focus) {
         title = tab == 1 ? "Input channels   ->   Outputs" : "Outputs   ->   Playback sinks";
-        for (const auto& n : nodes) {
-            const bool output = n.scope == "output" || (n.scope == "device" && !link_badge(n.kind,n.scope).empty());
+        // A device send is listed once, as the output channel that feeds it.
+        const auto direct = [&](const RouteNode& device) {
+            return std::any_of(nodes.begin(), nodes.end(), [&](const auto& n) {
+                return n.scope == "output" && n.kind == "device link" && n.name == device.name && feeds(n,device.id);
+            });
+        };
+        for (const auto* node : sorted) {
+            const auto& n = *node;
+            const bool output = n.scope == "output" ||
+                (n.scope == "device" && !link_badge(n.kind,n.scope).empty() && !direct(n));
             const bool input = n.scope != "output" && n.scope != "device";
-            if (tab == 2 ? output : input) fresh.push_back(summary(nodes, n));
+            if (tab == 2 ? output : input) add(n, summary(nodes, n));
         }
     } else {
         const auto badge = link_badge(focus->kind,focus->scope);
         title = "Routes  /  " + (badge.empty() ? "" : badge + " ") + focus->name;
         if (focus->scope == "device") {
-            for (const auto& n : nodes)
-                if (n.scope == "output" && n.kind == "playback")
-                    fresh.push_back(choice(nodes, *focus, n));
+            for (const auto* node : sorted)
+                if (node->scope == "output" && node->kind == "playback")
+                    add(*node, choice(nodes, *focus, *node));
         } else if (focus->scope != "output") {
-            for (const auto& n : nodes)
-                if (n.scope == "output") fresh.push_back(choice(nodes, *focus, n));
+            for (const auto* node : sorted)
+                if (node->scope == "output") add(*node, choice(nodes, *focus, *node));
         } else {
-            for (const auto& n : nodes) {
-                if (n.scope != "device") continue;
+            for (const auto* node : sorted) {
+                const auto& n = *node;
+                if (n.scope != "device" || focus->kind == "device link") continue;
                 if (feeds(*focus, n.id) || (focus->kind == "playback" && n.kind != "offline"))
-                    fresh.push_back(choice(nodes, *focus, n));
+                    add(n, choice(nodes, *focus, n));
             }
             if (focus->kind == "default") title += "  /  System default";
             if (focus->kind == "virtual mic") title += "  /  Virtual microphone";
-            for (const auto& n : nodes)
-                if (n.scope != "device" && n.scope != "output") fresh.push_back(choice(nodes, *focus, n));
+            for (const auto* node : sorted)
+                if (node->scope != "device" && node->scope != "output") add(*node, choice(nodes, *focus, *node));
         }
     }
     if (!items.empty()) {

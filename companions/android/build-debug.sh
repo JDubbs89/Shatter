@@ -5,12 +5,15 @@ cd "$(dirname "$0")"
 sdk=${ANDROID_HOME:-"$HOME/Android/Sdk"}
 tools="$sdk/build-tools/${BUILD_TOOLS:-36.0.0}"
 ndk=${ANDROID_NDK_HOME:-"$sdk/ndk/27.1.12297006"}
-android="$sdk/platforms/android-35/android.jar"
+platform=${ANDROID_PLATFORM:-android-35}
+# A newer platform compiles the same sources. The target SDK stays at 35.
+[ -n "${ANDROID_PLATFORM:-}" ] || [ -f "$sdk/platforms/$platform/android.jar" ] || platform=android-36
+android="$sdk/platforms/$platform/android.jar"
 out="$PWD/../../build/android"
 mkdir -p "$out/classes" "$out/dex"
 "$tools/aapt2" compile --dir src/main/res -o "$out/resources.zip"
 "$tools/aapt2" link -I "$android" --min-sdk-version 29 --target-sdk-version 35 \
-    --version-code 2 --version-name 0.2 --debug-mode --manifest src/main/AndroidManifest.xml \
+    --version-code 4 --version-name 0.4 --debug-mode --manifest src/main/AndroidManifest.xml \
     --java "$out/generated" -o "$out/base.apk" "$out/resources.zip"
 javac --release 17 -classpath "$android" -d "$out/classes" src/main/java/org/shatter/link/*.java "$out/generated/org/shatter/link/R.java"
 "$tools/d8" --lib "$android" --min-api 29 --output "$out/dex" "$out"/classes/org/shatter/link/*.class

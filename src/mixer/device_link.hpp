@@ -7,7 +7,8 @@
 namespace shatter::mixer {
 
 struct DeviceLink {
-    enum class Action { list, browse, receive, send, peer, stop, channels, share, edit };
+    enum class Action { list, browse, receive, send, peer, stop, channels, share, edit,
+                        saved, open, forget, overview };
     Action action = Action::list;
     std::string name;
     std::string offer, code;
