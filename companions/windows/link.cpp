@@ -30,7 +30,7 @@ void check(HRESULT hr)
 void stream(const mixer::DeviceLink& link)
 {
     const bool sending = link.action == mixer::DeviceLink::Action::send;
-    Endpoint network(sending ? link.name : link.offer, link.code, false, nullptr, 0, link.encrypted);
+    Endpoint network(sending ? link.name : link.offer, link.code, false, nullptr, link.encrypted);
     std::cout << link.name << "  " << network.state() << ". Ctrl+C stops the link." << std::endl;
     while (running && network.alive() && !network.paired()) Sleep(50);
     if (!running) return;
@@ -68,7 +68,9 @@ void stream(const mixer::DeviceLink& link)
         UINT32 capacity = 0;
         check(client->GetBufferSize(&capacity));
         check(client->Start());
-        std::array<unsigned char, max_frames * frame_bytes> samples{};
+        std::array<std::int16_t, max_frames * 2> samples{};
+        // The link has its own buffer. Keep only enough here for timer jitter.
+        capacity = std::min<UINT32>(capacity, 1440);
         while (running.load() && network.alive()) {
             const UINT32 frames = network.read(samples.data());
             if (!frames) continue;

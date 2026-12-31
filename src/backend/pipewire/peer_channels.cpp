@@ -18,11 +18,12 @@ using namespace std::chrono_literals;
 
 struct PipeWireBackend::PeerState {
     struct Input {
-        LinkModule receiver;
+        LinkPlayback receiver;
         std::string key;
-        int port{};
-        std::unique_ptr<link::Codec> codec;
+        std::shared_ptr<link::Playout> audio = std::make_shared<link::Playout>();
+        uint32_t position = 0;
     };
+    std::map<uint32_t,uint32_t> sent; // Frames shared so far, by channel.
     peer::Grants grants;
     peer::Channels remote;
     std::map<uint32_t,Input> inputs;
@@ -116,7 +117,6 @@ bool PipeWireBackend::start_peer(const mixer::DeviceLink& cmd,
         }
     }
     auto& session = device_links_[cmd.name];
-    session.bridge = std::make_shared<link::Socket>(false,true);
     session.link.action = Action::peer;
     session.peer = std::move(state);
     session.endpoint = std::move(endpoint);
@@ -209,18 +209,13 @@ void PipeWireBackend::pump_peers()
                     if (p.inputs.contains(id)) continue;
                     auto& input = p.inputs[id];
                     // Never pass the peer's display name into PipeWire arguments.
-                    mixer::DeviceLink direction;
-                    direction.action = Action::receive;
-                    direction.name = import_key(name,c.name,p.inputs);
-                    input.key = direction.name;
-                    input.port = link::Socket(false,true).port();
-                    if (!input.receiver.load(context_,direction,input.port,p.error)) {
+                    input.key = import_key(name,c.name,p.inputs);
+                    if (!input.receiver.open(core_,input.key,input.audio,p.error)) {
                         p.inputs.erase(id);
                         continue;
                     }
-                    input.codec = std::make_unique<link::Codec>(direction.name);
                     NodeInfo node;
-                    node.identity = "device-link:"+direction.name;
+                    node.identity = "device-link:"+input.key;
                     node.application = name+" / "+c.name;
                     std::lock_guard lock(nodes_mutex_);
                     auto index = get_or_create_channel_locked(node);
@@ -244,10 +239,14 @@ void PipeWireBackend::pump_peers()
                 });
             } else if (auto id = peer::audio_id(data); id && p.inputs.contains(id)) {
                 auto& input = p.inputs.at(id);
-                link::Packet raw{};
-                int bytes = input.codec->encode(raw,data.data()+28,int(data.size()-28)/4);
-                s.bridge->send(link::address(INADDR_LOOPBACK,input.port),
-                               std::string(reinterpret_cast<char*>(raw.data()),bytes));
+                std::array<std::int16_t,peer::frames*2> pcm;
+                std::memcpy(pcm.data(),data.data()+28,data.size()-28);
+                const auto frames = uint32_t(data.size()-28)/4;
+                // Fill the place of a lost packet. Older versions send no position.
+                const auto at = peer::audio_position(data);
+                if (at && input.position && at-input.position<=2400) input.audio->conceal(int(at-input.position));
+                input.audio->push(pcm.data(),int(frames));
+                input.position = at ? at+frames : 0;
             }
         }
         if (!p.remote.empty() && now-p.lastMap>3s) { p.remote.clear(); p.inputs.clear(); }
@@ -341,7 +340,10 @@ void PipeWireBackend::pump_peers()
                     count = std::max(count,block.count);
                     for (size_t i=0;i<block.count*2;++i) mix[i]+=block.samples[i]*gain;
                 }
-                if (count) s.endpoint->send_peer(peer::audio(id,mix.data(),count));
+                if (!count) continue;
+                auto& position = s.peer->sent.try_emplace(id,1).first->second;
+                s.endpoint->send_peer(peer::audio(id,mix.data(),count,position));
+                position += uint32_t(count);
             }
         }
     }

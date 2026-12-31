@@ -120,12 +120,13 @@ struct Grants {
     }
 };
 
-inline std::string audio(uint32_t id, const float* samples, size_t count)
+// Position counts the channel's frames, so the other end can place a loss.
+inline std::string audio(uint32_t id, const float* samples, size_t count, uint32_t position = 0)
 {
     if (!id || !count || count>frames) return {};
     std::string data(28+count*4,0);
     data.replace(0,4,"PCM1");
-    for (int i=0;i<4;++i) data[4+i]=char(id>>(i*8));
+    for (int i=0;i<4;++i) { data[4+i]=char(id>>(i*8)); data[8+i]=char(position>>(i*8)); }
     for (size_t i=0;i<count*2;++i) {
         float sample = std::isfinite(samples[i]) ? samples[i] : 0;
         int value = int(std::clamp(sample,-1.f,1.f)*32767);
@@ -142,5 +143,12 @@ inline uint32_t audio_id(const std::string& packet)
     uint32_t id = 0;
     for (int i=0;i<4;++i) id |= uint32_t(uint8_t(packet[4+i]))<<(8*i);
     return id;
+}
+
+inline uint32_t audio_position(const std::string& packet)
+{
+    uint32_t position = 0;
+    for (int i=0;i<4;++i) position |= uint32_t(uint8_t(packet[8+i]))<<(8*i);
+    return position;
 }
 } // namespace shatter::link::peer

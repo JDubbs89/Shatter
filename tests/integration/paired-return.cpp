@@ -40,7 +40,7 @@ int main(int argc, char** argv)
             std::this_thread::sleep_for(10ms);
             continue;
         }
-        Endpoint console(id,pin,false,nullptr,0,false,self);
+        Endpoint console(id,pin,false,nullptr,false,self);
         peer::Channels offered;
         peer::Channel echo;
         echo.id = echo.revision = 1;

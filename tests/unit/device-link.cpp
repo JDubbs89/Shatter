@@ -4,12 +4,11 @@
 #include "../../companions/network.hpp"
 #include "../../companions/peer.hpp"
 
-extern "C" {
-#include <pipewire/conf.h>
-}
 #include <pipewire/properties.h>
 #include <gtest/gtest.h>
 #include <memory>
+#include <numbers>
+#include <optional>
 
 using namespace std::chrono_literals;
 
@@ -57,33 +56,6 @@ static auto props(const std::string& text)
 {
     return std::unique_ptr<pw_properties, decltype(&pw_properties_free)>(
         pw_properties_new_string(text.c_str()), pw_properties_free);
-}
-
-TEST(DeviceLink, PipeWireRulesRequireMatchingAudioNameAndPeer)
-{
-    auto args = props(vban_arguments({DeviceLink::Action::receive, "Phone"}, 6990));
-    ASSERT_TRUE(args);
-    EXPECT_STREQ(pw_properties_get(args.get(), "source.port"), "6990");
-    const auto* rules = pw_properties_get(args.get(), "stream.rules");
-    ASSERT_NE(rules, nullptr);
-    const auto match = [&](std::string properties) {
-        bool created = false;
-        auto input = props(properties);
-        pw_conf_match_rules(rules, std::strlen(rules), nullptr, &input->dict,
-            [](void* result, const char*, const char* action, const char*, size_t) {
-                *static_cast<bool*>(result) = std::string_view(action) == "create-stream";
-                return 0;
-            }, &created);
-        return created;
-    };
-    EXPECT_TRUE(match("sess.media=audio sess.name=Phone vban.ip=127.0.0.1"));
-    EXPECT_FALSE(match("sess.media=audio sess.name=Phone vban.ip=10.0.0.8"));
-    EXPECT_FALSE(match("sess.media=audio sess.name=Other vban.ip=127.0.0.1"));
-    EXPECT_FALSE(match("sess.media=midi sess.name=Phone vban.ip=127.0.0.1"));
-    auto stream = props(pw_properties_get(args.get(), "stream.props"));
-    EXPECT_EQ(shatter::mixer::device_link_key(pw_properties_get(stream.get(), "application.id"), ""), "Phone");
-    EXPECT_EQ(shatter::mixer::device_link_key("", pw_properties_get(stream.get(), "node.name")), "Phone");
-    EXPECT_STREQ(pw_properties_get(stream.get(), "media.class"), "Stream/Output/Audio");
 }
 
 TEST(DeviceLink, SenderIsExplicitOnly)
@@ -206,6 +178,9 @@ TEST(DeviceLink, ExpiryWrongCodeAndAddressPinning)
     EXPECT_FALSE(sub.accepts(address(456,8000),sub.mac));
     EXPECT_FALSE(sub.accepts(address(123,9000),sub.mac));
     EXPECT_FALSE(sub.accepts(address(123,8000),"aa:bb:cc:dd:ee:01"));
+    // The neighbour table is briefly empty while the kernel checks an address.
+    EXPECT_TRUE(sub.accepts(address(123,8000),""));
+    EXPECT_FALSE(Subscription{}.accepts({},""));
 }
 
 namespace {
@@ -215,7 +190,9 @@ struct MemoryDatagram {
     inline static std::mutex lock;
     inline static std::multimap<int,MemoryDatagram*> sockets;
     inline static int nextPort = 20000;
-    inline static std::atomic<bool> offline{false};
+    inline static std::atomic<bool> offline{false}, lossy{false};
+    int count = 0;
+    std::optional<std::pair<Address,std::string>> delayed;
     std::deque<std::pair<Address,std::string>> packets;
     int port;
     MemoryDatagram(bool discovery = false) {
@@ -230,12 +207,22 @@ struct MemoryDatagram {
     bool send(Address dest, const std::string& data) {
         std::lock_guard guard(lock);
         if (offline) return true;
+        const bool audio = data.starts_with("DATA") || data.starts_with("SEAL");
+        // Lose some audio and requests, and let the next packet overtake others.
+        if (lossy && (audio || data.starts_with("MISS")) && ++count%9 == 0) return true;
+        if (lossy && audio && count%7 == 0 && !delayed) { delayed.emplace(dest,data); return true; }
         const auto [first,last] = sockets.equal_range(ntohs(dest.sin_port));
         for (auto it = first; it != last; ++it)
             it->second->packets.emplace_back(shatter::link::address(INADDR_LOOPBACK,port),data);
+        if (delayed && audio) {
+            const auto [to,late] = *std::exchange(delayed,{});
+            const auto [begin,end] = sockets.equal_range(ntohs(to.sin_port));
+            for (auto it = begin; it != end; ++it)
+                it->second->packets.emplace_back(shatter::link::address(INADDR_LOOPBACK,port),late);
+        }
         return true;
     }
-    void wait(int) { std::this_thread::sleep_for(5ms); }
+    void wait(int, void* = nullptr) { std::this_thread::sleep_for(5ms); }
     bool read(Address& a, std::string& data) {
         std::lock_guard guard(lock);
         if (packets.empty()) return false;
@@ -250,7 +237,7 @@ struct MemoryDatagram {
 TEST(DeviceLink, TwoConsoleWorkersDiscoverPairAndExchangeStereo)
 {
     using namespace shatter::link;
-    AudioEndpoint<MemoryDatagram> first("Desk","",true,nullptr,0,true);
+    AudioEndpoint<MemoryDatagram> first("Desk","",true,nullptr,true);
     ASSERT_TRUE(first.state().starts_with("Code "));
     EXPECT_FALSE(first.send_peer(peer::manifest({})));
     AudioEndpoint<MemoryDatagram> second(first.id(),first.state().substr(5,8));
@@ -294,8 +281,8 @@ const shatter::link::Device desk{"00000000000000aa","Desk"}, phone{"000000000000
 // Pair once with a code and return what each end keeps.
 std::pair<shatter::link::Saved,shatter::link::Saved> pair_once(bool encrypted)
 {
-    Memory host("Mix","",false,nullptr,0,encrypted,desk);
-    Memory sub(host.id(),host.state().substr(5,8),false,nullptr,0,false,phone);
+    Memory host("Mix","",false,nullptr,encrypted,desk);
+    Memory sub(host.id(),host.state().substr(5,8),false,nullptr,false,phone);
     std::pair<shatter::link::Saved,shatter::link::Saved> kept;
     EXPECT_FALSE(host.saved(kept.first));
     EXPECT_TRUE(eventually([&] { return host.paired() && sub.paired(); }));
@@ -329,14 +316,16 @@ TEST(DeviceLink, SavedLinksReopenFromEitherEndWithoutACode)
             EXPECT_EQ(first.state().ends_with("Encrypted"),encrypted);
             auto& sender = subscriber_first ? second : first;
             auto& receiver = subscriber_first ? first : second;
-            std::int16_t samples[]{1,-1}, heard[512]{};
-            EXPECT_TRUE(eventually([&] { sender.write(samples,1); return receiver.read(heard) == 1; }));
-            EXPECT_EQ(heard[1],-1);
+            std::vector<std::int16_t> samples(480,1000), heard(480);
+            EXPECT_TRUE(eventually([&] {
+                sender.write(samples.data(),240);
+                return receiver.read(heard.data()) == 240 && heard[240] == 1000;
+            }));
         }
         // Another secret never connects.
         auto stranger = sub;
         stranger.secret = std::string(64,'0');
-        Memory real(host,desk,nullptr,0,700ms), fake(stranger,phone,nullptr,0,700ms);
+        Memory real(host,desk,nullptr,700ms), fake(stranger,phone,nullptr,700ms);
         EXPECT_TRUE(eventually([&] { return !real.alive() && !fake.alive(); }));
         EXPECT_EQ(real.state(),"Device offline");
     }
@@ -357,6 +346,143 @@ TEST(DeviceLink, SavedLinksSurviveANetworkDropAndEndWhenStopped)
     b.reset();
     EXPECT_TRUE(eventually([&] { return !a.alive(); },1s));
     EXPECT_EQ(a.state(),"Stopped by the other device");
+}
+
+TEST(DeviceLink, LostAndReorderedPacketsArriveInOrder)
+{
+    using namespace shatter::link;
+    // The shared-channel transport shows exactly what was delivered.
+    AudioEndpoint<MemoryDatagram> first("Desk","",true,nullptr,true);
+    AudioEndpoint<MemoryDatagram> second(first.id(),first.state().substr(5,8));
+    ASSERT_TRUE(eventually([&] { return first.paired() && second.paired(); }));
+    MemoryDatagram::lossy = true;
+    constexpr uint32_t total = 300;
+    std::vector<uint32_t> order;
+    const float samples[2]{};
+    const auto collect = [&] {
+        for (const auto& data : second.receive_peer()) order.push_back(peer::audio_position(data));
+        return order.size() >= total;
+    };
+    for (uint32_t i = 1; i <= total; ++i) {
+        first.send_peer(peer::audio(1,samples,1,i));
+        std::this_thread::sleep_for(3ms);
+        collect();
+    }
+    eventually(collect,1s);
+    MemoryDatagram::lossy = false;
+    EXPECT_TRUE(std::is_sorted(order.begin(),order.end()));
+    EXPECT_EQ(std::adjacent_find(order.begin(),order.end()),order.end());
+    EXPECT_GE(order.size(),total-6); // Requests are lost too.
+    EXPECT_GT(second.packets_recovered(),20u);
+}
+
+namespace {
+// Runs a sender and a player on a simulated clock.
+struct Playback {
+    using Clock = shatter::link::Clock;
+    shatter::link::Playout playout;
+    Clock::time_point begin = Clock::now(), now = begin;
+    std::int64_t sent = 0;
+    double next_send = 0, next_pull = 0; // Milliseconds
+    double step = 0;                     // Largest change between two samples
+    float last = 0;
+    size_t silent = 0;
+
+    void run(double seconds, double sender_ppm = 0, double stall_ms = 0, int lose_every = 0) {
+        const double end = next_pull + seconds*1000;
+        std::vector<double> held;
+        double wait = 0;
+        while (next_pull < end) {
+            if (next_send <= next_pull) {
+                std::array<std::int16_t,480> pcm;
+                for (int i = 0; i < 240; ++i, ++sent)
+                    pcm[2*i] = pcm[2*i+1] = std::int16_t(10000*std::sin(double(sent)*2*std::numbers::pi*440/48000));
+                queue.push_back(pcm);
+                next_send += 5/(1+sender_ppm/1e6);
+                if (std::fmod(next_send,1000) >= stall_ms)
+                    for (; !queue.empty(); queue.pop_front())
+                        if (lose_every && ++packets%lose_every == 0) playout.conceal(240);
+                        else playout.push(queue.front().data(),240);
+            } else {
+                std::array<float,512> out;
+                now = begin + std::chrono::microseconds(std::int64_t(next_pull*1000));
+                playout.pull(out.data(),256,now);
+                for (int i = 0; i < 256; ++i) {
+                    step = std::max(step,double(std::abs(out[2*i]-last)));
+                    last = out[2*i];
+                    quiet = std::abs(last) < 1e-4 ? quiet+1 : 0;
+                    silent += quiet > 8;
+                }
+                next_pull += 256/48.0;
+            }
+        }
+    }
+    void measure() { silent = 0; step = 0; }
+private:
+    std::deque<std::array<std::int16_t,480>> queue;
+    int packets = 0;
+    size_t quiet = 0;
+};
+constexpr double smooth = 10000/32768.0*2*std::numbers::pi*440/48000*1.5; // The tone's own slope
+}
+
+TEST(Playout, FollowsTheOtherClockWithoutDropouts)
+{
+    for (const double ppm : {-300.,0.,300.}) {
+        Playback p;
+        p.run(20,ppm);
+        p.measure();
+        p.run(120,ppm);
+        EXPECT_EQ(p.playout.underruns(),0u) << ppm;
+        EXPECT_EQ(p.silent,0u) << ppm;
+        EXPECT_LT(p.step,smooth) << ppm;
+        EXPECT_LE(p.playout.delay_ms(),20) << ppm;
+    }
+}
+
+TEST(Playout, ReturnsToLowDelayAfterAStall)
+{
+    Playback p;
+    p.run(5);
+    const auto before = p.playout.delay_ms();
+    p.run(1,0,200);
+    p.measure();
+    p.run(1);
+    EXPECT_EQ(p.silent,0u);
+    EXPECT_LE(p.playout.delay_ms(),before+230);
+    p.run(40);
+    EXPECT_LE(p.playout.delay_ms(),20);
+    // Regular power-save stalls are absorbed after the first ones.
+    p.run(3,0,40);
+    p.measure();
+    p.run(20,50,40);
+    EXPECT_EQ(p.silent,0u);
+    EXPECT_LE(p.playout.delay_ms(),80);
+    p.run(60);
+    EXPECT_LE(p.playout.delay_ms(),20);
+}
+
+TEST(Playout, HidesLostPacketsWithoutClicks)
+{
+    Playback p;
+    p.run(2);
+    p.measure();
+    p.run(20,0,0,50);
+    EXPECT_EQ(p.silent,0u);
+    EXPECT_LT(p.step,smooth*2.5);
+}
+
+TEST(Playout, DropsOldAudioWhenNobodyListens)
+{
+    shatter::link::Playout playout;
+    std::vector<std::int16_t> pcm(480,1000), out(480);
+    for (int i = 0; i < 1000; ++i) playout.push(pcm.data(),240);
+    playout.pull(out.data(),240);
+    EXPECT_EQ(std::ranges::count(out,1000),0);
+    for (int i = 0; i < 6; ++i) playout.push(pcm.data(),240);
+    playout.pull(out.data(),240);
+    EXPECT_EQ(out[479],1000);
+    EXPECT_LE(playout.delay_ms(),25);
 }
 
 TEST(DeviceLink, SavedDirectoryShowsPresenceAndCalls)

@@ -23,7 +23,7 @@ int main(int argc, char** argv)
         Address from;
         for (std::string id; !link && Clock::now() < limit; std::this_thread::sleep_for(10ms))
             if (browser.next(from, id) && id.find("Phone@") == 0 && neighbour(from) == "local")
-                link = std::make_unique<Endpoint>(id, pin, false, nullptr, 0, false, self);
+                link = std::make_unique<Endpoint>(id, pin, false, nullptr, false, self);
     } else {
         std::string line;
         std::ifstream file(argv[2]);

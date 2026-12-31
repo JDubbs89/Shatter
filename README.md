@@ -185,7 +185,7 @@ Every pairing is saved on both ends. The code is needed once.
 
 The TUI marks incoming playback with cyan `[PLAY]` and outgoing destinations with amber `[SEND]`. Magenta `[P2P IN]` marks a channel shared by a console peer and `[P2P OUT]` marks one you share with it. The Devices tab lists the session itself as `[P2P]`.
 
-The Linux console requires the PipeWire VBAN send and receive modules. Give each channel a unique name of 1–15 ASCII letters, digits, underscores or hyphens without a leading hyphen.
+The Linux console requires the PipeWire VBAN send module. Give each channel a unique name of 1–15 ASCII letters, digits, underscores or hyphens without a leading hyphen.
 
 | Key in Devices | Action |
 | --- | --- |
@@ -200,7 +200,7 @@ Pairing gives both ends a shared key for that channel. Select a saved device and
 
 A reopened channel keeps its name, direction and encryption mode, so its routes, levels and mutes apply again. Channels you shared with a console peer are shared again with the same access.
 
-If the network drops, both ends try to reconnect for two minutes. Stopping either end ends the session on both. If you stop a session before it connects, calls from that device are ignored for about two minutes so that it does not reopen at once.
+If the network drops for more than six seconds, both ends try to reconnect for two minutes. Stopping either end ends the session on both. If you stop a session before it connects, calls from that device are ignored for about two minutes so that it does not reopen at once.
 
 Forgetting a device removes its key from this end only, which is enough to prevent it from connecting. The console keeps up to 32 saved channels in `~/.config/shatter/saved-devices`, readable only by your user. **Anyone who can read that file can connect as your device**, so keep it out of shared backups.
 
@@ -248,6 +248,16 @@ Stop with `shatter link stop Bridge`. Shows retain levels and assignments by cha
 
 `shatter link saved` lists saved devices and whether they are online. Connect with `shatter link open <device>` and remove one with `shatter link forget <device>`, using the device name, channel name or listed ID. For example, run `shatter link open "Pixel 9"`.
 
+### Delay and lost packets
+
+A receiver asks again for packets that do not arrive and puts late ones back in order. If a packet cannot be recovered in time, a short blend hides the gap. Playback speed is adjusted by at most 0.3% to match the sending device's clock, so the two do not drift apart.
+
+The buffer adjusts itself. On a steady network it adds about 10 to 20 ms. After an interruption it grows enough to cover another one like it, and shrinks again after about 15 seconds without one. The Devices tab shows the current buffer for incoming audio next to **Connected**. `shatter link list` also shows how many packets were recovered and lost.
+
+If the buffer stays large, the network is delivering audio in bursts. Use 5 GHz Wi-Fi, move closer to the access point or connect the computer by cable. On Android 14 and later, the system only prevents Wi-Fi power saving while Shatter Link is on screen. Bluetooth headphones add their own delay, often more than 100 ms. **6 Settings** offers a low latency mode for them.
+
+Update both ends for the best result. Version 0.4 of the Android app still connects but cannot resend lost packets.
+
 ### Network and privacy
 
 Discovery uses IPv4 broadcast UDP 46980. Pairing and media use dynamic unicast UDP ports. Both devices need local network access on the same broadcast domain with client isolation disabled. No mixer control service is exposed. Announcements and presence queries are broadcast. Raw VBAN clients cannot subscribe.
@@ -262,7 +272,7 @@ Start sharing on the device whose playback you want. Browse on the receiving dev
 - **Windows** — Build Shatter on Windows 10 or later. Run `shatter link send Phone` to share default WASAPI playback. To listen, use `shatter link browse` and `shatter link receive <offer>`. Stop with **Ctrl+C**. Loopback includes playback on the default device. The Windows companion does not save devices, so each new session needs a code.
 - **iOS** — Run `xcodegen generate` in `companions/ios` on a Mac. Set a unique project-wide `SHATTER_ID` and sign both targets with the same team, App Group `group.$(SHATTER_ID)` and Apple multicast networking entitlement. Save the channel name and grant local network access. Use the system broadcast picker for ReplayKit app audio. Return to the app to view the code. For playback, browse broadcasts, select a sender, type its code and tap Listen. Video and microphone buffers are ignored. Apps may restrict capture. The iOS companion does not save devices, so each new session needs a code.
 
-For a local check on a broadcast-capable LAN, run `ctest --test-dir build -R device_link_loopback --output-on-failure` from a testing build. It shares synthetic playback with a paired test console, checks the meter of the channel it shares back, and checks that gain requests only apply once editing is allowed. It requires permission to bind local sockets.
+For a local check on a broadcast-capable LAN, run `ctest --test-dir build -R device_link_loopback --output-on-failure` from a testing build. `device_link_quality` in the same build plays a tone over a deliberately poor link and measures dropouts and delay. The loopback test shares synthetic playback with a paired test console, checks the meter of the channel it shares back, and checks that gain requests only apply once editing is allowed. It requires permission to bind local sockets.
 
 ## Commands and routing
 

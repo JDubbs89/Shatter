@@ -13,7 +13,7 @@ out="$PWD/../../build/android"
 mkdir -p "$out/classes" "$out/dex"
 "$tools/aapt2" compile --dir src/main/res -o "$out/resources.zip"
 "$tools/aapt2" link -I "$android" --min-sdk-version 29 --target-sdk-version 35 \
-    --version-code 4 --version-name 0.4 --debug-mode --manifest src/main/AndroidManifest.xml \
+    --version-code 5 --version-name 0.5 --debug-mode --manifest src/main/AndroidManifest.xml \
     --java "$out/generated" -o "$out/base.apk" "$out/resources.zip"
 javac --release 17 -classpath "$android" -d "$out/classes" src/main/java/org/shatter/link/*.java "$out/generated/org/shatter/link/R.java"
 "$tools/d8" --lib "$android" --min-api 29 --output "$out/dex" "$out"/classes/org/shatter/link/*.class

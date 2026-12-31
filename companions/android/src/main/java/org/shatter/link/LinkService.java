@@ -29,6 +29,23 @@ public final class LinkService extends Service {
     }
     private volatile boolean running;
     private MediaProjection projection;
+    private final java.util.List<android.net.wifi.WifiManager.WifiLock> radio = new java.util.ArrayList<>();
+    private PowerManager.WakeLock awake;
+
+    /** Power saving delays packets by 100 ms or more and stops the link with the screen off. */
+    @SuppressWarnings("deprecation")
+    private void stayAwake() {
+        var wifi = getSystemService(android.net.wifi.WifiManager.class);
+        // Low latency applies with the app on screen. High performance also covers screen off before Android 14.
+        for (int mode : new int[]{android.net.wifi.WifiManager.WIFI_MODE_FULL_LOW_LATENCY,
+                                  android.net.wifi.WifiManager.WIFI_MODE_FULL_HIGH_PERF}) {
+            var lock = wifi.createWifiLock(mode, "shatter:link" + mode);
+            lock.acquire();
+            radio.add(lock);
+        }
+        awake = getSystemService(PowerManager.class).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "shatter:link");
+        awake.acquire();
+    }
     static byte[] crypt(int op, byte[] key, byte[] iv, byte[] input) throws java.security.GeneralSecurityException {
         return LinkCrypto.apply(op,key,iv,input);
     }
@@ -91,6 +108,7 @@ public final class LinkService extends Service {
         listening = receive == null ? "" : "Pairing";
         running = active = true;
         try {
+            stayAwake();
             if (send != null) {
                 Intent token = intent.getParcelableExtra("token");
                 projection = getSystemService(MediaProjectionManager.class)
@@ -114,6 +132,7 @@ public final class LinkService extends Service {
     private void stream(String name, String code, String saved, AudioPlaybackCaptureConfiguration capture,
                         boolean encrypt, boolean quiet) {
         boolean send = capture != null;
+        android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO);
         long socket = 0;
         AudioRecord record = null;
         AudioTrack track = null;
@@ -160,14 +179,21 @@ public final class LinkService extends Service {
                 track = new AudioTrack.Builder().setAudioFormat(format)
                     .setAudioAttributes(new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
                         .setAllowedCapturePolicy(AudioAttributes.ALLOW_CAPTURE_BY_NONE).build())
-                    .setBufferSizeInBytes(Math.max(7680, AudioTrack.getMinBufferSize(48000, mask,
+                    .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+                    .setBufferSizeInBytes(Math.max(15360, AudioTrack.getMinBufferSize(48000, mask,
                         AudioFormat.ENCODING_PCM_16BIT))).build();
+                // The link has its own network buffer. Start small here and grow
+                // only if this phone cannot keep up.
+                int size = track.setBufferSizeInFrames(960), misses = 0;
                 track.play();
                 while (running) {
                     if (SystemClock.elapsedRealtime() - checked > 250) {
                         checked = SystemClock.elapsedRealtime();
                         listening = state(socket);
                         kept = kept || keep(socket);
+                        int now = track.getUnderrunCount();
+                        if (now > misses) size = track.setBufferSizeInFrames(size + 240);
+                        misses = now;
                     }
                     pcm.clear();
                     int bytes = transfer(socket, pcm, 0);
@@ -202,6 +228,9 @@ public final class LinkService extends Service {
         running = active = false;
         sharing = listening = muteNote = "";
         if (projection != null) projection.stop();
+        for (var lock : radio) if (lock.isHeld()) lock.release();
+        radio.clear();
+        if (awake != null && awake.isHeld()) awake.release();
         if (!status.startsWith("Error")) status = "Stopped";
         super.onDestroy();
     }

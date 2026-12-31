@@ -196,6 +196,24 @@ if [ "${3:-}" = link ]; then
     "$4" "$test_root/peer" reopen | grep -Fx 'TestAppA edit' || { "$binary" link list >&2; exit 1; }
     exit 0
 fi
+if [ "${3:-}" = quality ]; then
+    # <tool> <loss %> <stall ms> <clock ppm> <seconds>
+    "$binary" set mute app TestAppA on
+    "$4" shatter-test-speakers "$5" "$6" "$7" "$8" >"$test_root/phone" 2>&1 &
+    phone_pid=$!
+    for attempt in $(seq 1 50); do
+        if grep -q '^Phone@' "$test_root/phone"; then break; fi
+        sleep 0.1
+    done
+    read -r offer code <"$test_root/phone"
+    printf '%s\n' "$code" | "$binary" link receive "$offer"
+    wait "$phone_pid" || { cat "$test_root/phone" >&2; "$binary" link list >&2; exit 1; }
+    "$binary" link list
+    tail -1 "$test_root/phone"
+    # A busy test machine may add one or two gaps. Unrepaired loss causes dozens.
+    tail -1 "$test_root/phone" | awk '{ exit !($1 == "dropouts" && $2 <= 2 && $8 > 0 && $8 <= 150 && $12 == 0) }'
+    exit $?
+fi
 if [ "${3:-}" = saved ]; then
     # Pair once with a code, then reopen from either end without one.
     phone="$test_root/phone"

@@ -3,6 +3,7 @@
 #include "crypto.hpp"
 #include "offer.hpp"
 #include "saved.hpp"
+#include <array>
 #include <chrono>
 #include <set>
 
@@ -35,7 +36,8 @@ public:
     Clock::time_point deadline = Clock::now() + 120s;
     std::set<std::string> failures;
     bool paired = false, resumed = false;
-    uint64_t sent = 0, received = 0;
+    uint64_t sent = 0, received = 0, arrived = 0; // Arrived is the packet unwrapped last.
+    std::array<uint64_t,512> seen{};
 
     Pairing(const std::string& nameOrOffer, const std::string& pin, bool peer = false, bool encrypt = false)
         : host(pin.empty()), offer(host ? nameOrOffer + (encrypt ? (peer ? "@R" : "@E") : (peer ? "@Q" : "@S")) + nonce().substr(1) : nameOrOffer),
@@ -131,6 +133,29 @@ public:
         return true;
     }
 
+    // Asks for packets that did not arrive: the first one and a mask of the
+    // 64 that follow it. Older versions ignore this.
+    std::string missing(uint64_t first, uint64_t mask) {
+        if (!paired) return {};
+        std::string body = "MISS";
+        ++pulse_tx;
+        for (auto value : {pulse_tx,first,mask})
+            for (int i = 0; i < 8; ++i) body.push_back(char(value >> (8*i)));
+        return body + tag(outbound, body);
+    }
+    bool asked(const std::string& packet, uint64_t& first, uint64_t& mask) {
+        if (!paired || packet.size() != 60 || packet.compare(0,4,"MISS") ||
+            !matches(packet, tag(inbound, packet.substr(0,28)))) return false;
+        uint64_t values[3]{};
+        for (int n = 0; n < 3; ++n)
+            for (int i = 0; i < 8; ++i) values[n] |= uint64_t(uint8_t(packet[4+8*n+i])) << (8*i);
+        if (values[0] <= pulse_rx) return false;
+        pulse_rx = values[0];
+        first = values[1];
+        mask = values[2];
+        return true;
+    }
+
     std::string wrap(const void* data, int bytes)
     {
         if (!pulse_rx || (!sends && !duplex) || bytes < header || bytes >= int(Packet{}.size())) return {};
@@ -154,7 +179,8 @@ public:
             packet.size() >= overhead+audio.size() || packet.compare(0,4,encrypted ? "SEAL" : "DATA")) return 0;
         uint64_t counter = 0;
         for (int i = 0; i < 8; ++i) counter |= uint64_t(uint8_t(packet[4+i])) << (8*i);
-        if (counter <= received) return 0;
+        // A resent packet may follow newer ones. Each counter counts once.
+        if (counter + seen.size() <= received || seen[counter%seen.size()] == counter) return 0;
         const auto bytes = packet.size()-overhead;
         if (encrypted) {
             auto raw = crypto(Operation::open,openKey,packet.substr(0,12),packet.substr(12));
@@ -164,7 +190,8 @@ public:
             if (!matches(packet,tag(inbound,packet.substr(0,packet.size()-32)))) return 0;
             std::memcpy(audio.data(),packet.data()+12,bytes);
         }
-        received = counter;
+        seen[counter%seen.size()] = arrived = counter;
+        received = std::max(received,counter);
         return int(bytes);
     }
 private:

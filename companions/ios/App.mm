@@ -156,12 +156,13 @@
             [engine connect:player to:engine.mainMixerNode format:format];
             if (![engine startAndReturnError:&error]) throw std::runtime_error("Cannot start audio engine");
             [player play];
-            auto slots = dispatch_semaphore_create(10);
+            auto slots = dispatch_semaphore_create(4);
             int16_t samples[512];
             while (self->_listening.load() && source.alive()) {
                 @autoreleasepool {
+                    if (dispatch_semaphore_wait(slots, dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC))) continue;
                     int n = source.read(samples);
-                    if (!n || dispatch_semaphore_wait(slots, DISPATCH_TIME_NOW)) continue;
+                    if (!n) { dispatch_semaphore_signal(slots); break; }
                     AVAudioPCMBuffer *buffer = [[AVAudioPCMBuffer alloc] initWithPCMFormat:format frameCapacity:n];
                     buffer.frameLength = n;
                     for (int i = 0; i < n; ++i)

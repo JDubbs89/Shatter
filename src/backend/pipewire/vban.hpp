@@ -7,23 +7,14 @@
 
 namespace shatter::backend {
 
-// PipeWire owns packet parsing, jitter buffering and rate matching. The two
-// endpoints look like local playback and recording clients to the mixer.
+// PipeWire packs a device send into packets for the network worker. To the
+// mixer it looks like a local recording client.
 inline std::string vban_arguments(const mixer::DeviceLink& link, int local_port)
 {
     using Action = mixer::DeviceLink::Action;
     if (!mixer::valid_link_key(link.name) || local_port < 1024 || local_port > 65535)
         return {};
     const auto port = std::to_string(local_port);
-    if (link.action == Action::receive) {
-        const std::string id = std::string(mixer::link_prefix) + link.name;
-        return "{ source.ip = 127.0.0.1 source.port = " + port +
-            " sess.latency.msec = 40 stream.props = { media.class = Stream/Output/Audio"
-            " node.autoconnect = true application.name = DeviceLink application.id = " + id +
-            " node.name = " + id + " } stream.rules = [ { matches = [ { sess.media = audio"
-            " vban.ip = \"127.0.0.1\" sess.name = \"" + link.name +
-            "\" } ] actions = { create-stream = { } } } ] }";
-    }
     if (link.action != Action::send) return {};
     // Leave the sender unconnected until an output explicitly links to its
     // ports. Never fall back to recording the default microphone.

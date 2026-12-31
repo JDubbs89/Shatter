@@ -35,7 +35,7 @@ struct DeviceRow {
     std::string state() const {
         if (type == Type::offer) return "ID " + detail;
         if (type == Type::saved) return phase == "online" ? "Online" : "Offline";
-        return phase == "paired" ? "Connected" : phase == "code" ? "Code " + code() : detail;
+        return phase == "paired" ? detail.ends_with(" ms") ? "Connected  " + detail : "Connected" : phase == "code" ? "Code " + code() : detail;
     }
     std::string hint() const {
         const std::string mode = encrypted ? "   Encrypted" : "   Not encrypted";

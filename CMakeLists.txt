@@ -387,6 +387,13 @@ if(BUILD_TESTING)
         add_test(NAME device_link_saved
             COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/app-playback-routing.sh"
                 "$<TARGET_FILE:shatter>" "$<TARGET_FILE:pipewire_test_input>" saved "$<TARGET_FILE:saved_device>")
+        add_executable(lossy_phone tests/integration/lossy-phone.cpp)
+        target_compile_features(lossy_phone PRIVATE cxx_std_20)
+        target_link_libraries(lossy_phone PRIVATE OpenSSL::Crypto Threads::Threads PkgConfig::PIPEWIRE)
+        add_test(NAME device_link_quality
+            COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/app-playback-routing.sh"
+                "$<TARGET_FILE:shatter>" "$<TARGET_FILE:pipewire_test_input>" quality "$<TARGET_FILE:lossy_phone>" 1 60 100 10)
+        set_tests_properties(device_link_quality PROPERTIES TIMEOUT 60 RUN_SERIAL TRUE)
         set_tests_properties(device_link_saved PROPERTIES TIMEOUT 60 RUN_SERIAL TRUE)
         set_tests_properties(device_send_routing PROPERTIES TIMEOUT 90 RUN_SERIAL TRUE)
         set_tests_properties(device_link_loopback PROPERTIES TIMEOUT 45 RUN_SERIAL TRUE SKIP_RETURN_CODE 77)

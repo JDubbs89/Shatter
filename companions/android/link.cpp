@@ -22,7 +22,7 @@ Java_org_shatter_link_LinkService_open(JNIEnv* env, jclass, jstring name, jstrin
             if (!shatter::link::Saved::parse(line, link)) throw std::runtime_error("Saved device is damaged. Pair it again");
             return reinterpret_cast<jlong>(new Endpoint(link, own));
         }
-        return reinterpret_cast<jlong>(new Endpoint(text(env, name), text(env, code), false, nullptr, 0, encrypt, own));
+        return reinterpret_cast<jlong>(new Endpoint(text(env, name), text(env, code), false, nullptr, encrypt, own));
     } catch (const std::exception& e) {
         env->ThrowNew(env->FindClass("java/io/IOException"), e.what());
         return 0;
@@ -36,7 +36,7 @@ Java_org_shatter_link_LinkService_transfer(JNIEnv* env, jclass, jlong ptr, jobje
     if (!endpoint->alive()) return -1;
     auto* pcm = env->GetDirectBufferAddress(buffer);
     if (!pcm || env->GetDirectBufferCapacity(buffer) < std::max(1024, int(bytes))) return -1;
-    if (bytes == 0) return endpoint->read(pcm) * 4;
+    if (bytes == 0) return endpoint->read(pcm) * 4; // 5 ms, without waiting.
     return endpoint->write(pcm, bytes / 4) ? bytes : -1;
 }
 

@@ -9,6 +9,7 @@
 #include <memory>
 namespace shatter::link {
 class Socket;
+class Playout;
 template<class Datagram> class AudioEndpoint;
 template<class Datagram> struct BroadcastBrowser;
 template<class Datagram> class SavedDirectory;
@@ -285,6 +286,15 @@ private:
         ~LinkModule() { if (module) pw_impl_module_destroy(module); }
         bool load(pw_context* context, const mixer::DeviceLink& link, int port, std::string& error);
     };
+    // Plays a link's network buffer as a normal application stream.
+    struct LinkPlayback {
+        pw_stream* stream = nullptr;
+        spa_hook listener{};
+        pw_stream_events events{};
+        std::shared_ptr<link::Playout> source;
+        ~LinkPlayback() { if (stream) pw_stream_destroy(stream); }
+        bool open(pw_core* core, const std::string& key, std::shared_ptr<link::Playout> from, std::string& error);
+    };
     struct PeerState;
     spa_source* peer_timer_ = nullptr;
     void pump_peers();
@@ -308,7 +318,8 @@ private:
         mixer::DeviceLink link;
         std::string saved_id; // Empty until both ends have stored the link.
         std::shared_ptr<link::Socket> bridge;
-        LinkModule receiver, sender;
+        LinkPlayback receiver;
+        LinkModule sender;
         std::shared_ptr<link::AudioEndpoint<link::Socket>> endpoint;
     };
     std::shared_ptr<link::BroadcastBrowser<link::Socket>> browser_;

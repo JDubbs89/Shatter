@@ -1,8 +1,8 @@
 #pragma once
 #include "pairing.hpp"
+#include "playout.hpp"
 #include <atomic>
 #include <cstdio>
-#include <condition_variable>
 #include <deque>
 #include <map>
 #include <mutex>
@@ -13,6 +13,11 @@
 #include <iphlpapi.h>
 #else
 #include <fcntl.h>
+#include <netinet/in.h>
+#include <poll.h>
+#ifdef __ANDROID__
+#include <sys/resource.h>
+#endif
 #if !defined(__ANDROID__) && defined(__linux__)
 #include <ifaddrs.h>
 #include <fstream>
@@ -69,6 +74,11 @@ public:
             release();
             throw std::runtime_error("Cannot open LAN link socket");
         }
+        if (discovery) return;
+        // Best effort. Wi-Fi gives marked packets priority over bulk traffic.
+        int room = 1 << 19, urgent = 0xb8;
+        setsockopt(fd, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&room), sizeof room);
+        if (!local) setsockopt(fd, IPPROTO_IP, IP_TOS, reinterpret_cast<const char*>(&urgent), sizeof urgent);
     }
     ~Socket() { release(); }
     void release() {
@@ -78,13 +88,19 @@ public:
         close(fd);
 #endif
     }
-    // Sleep until a packet arrives or the time passes.
-    void wait(int ms) {
+    // Sleep until a packet arrives on either socket or the time passes.
+    void wait(int ms, Socket* other = nullptr) {
+#ifndef _WIN32
+        pollfd ready[]{{fd,POLLIN,0},{other ? other->fd : -1,POLLIN,0}};
+        poll(ready, 2, ms);
+#else
         fd_set set;
         FD_ZERO(&set);
         FD_SET(fd, &set);
+        if (other) FD_SET(other->fd, &set);
         timeval limit{ms / 1000, ms % 1000 * 1000};
-        select(int(fd) + 1, &set, nullptr, nullptr, &limit);
+        select(0, &set, nullptr, nullptr, &limit);
+#endif
     }
     int port() const {
         Address a{};
@@ -197,7 +213,9 @@ struct Subscription {
     Address source{};
     std::string mac;
     bool accepts(const Address& a, const std::string& current) const {
-        return !mac.empty() && same(source,a) && current == mac;
+        // The table forgets a device while its address is being checked again.
+        // Only a different address shows that something else has answered.
+        return !mac.empty() && same(source,a) && (current.empty() || current == mac);
     }
 };
 
@@ -323,11 +341,21 @@ class AudioEndpoint {
     Saved saved_link;
     Codec encoder, decoder;
     mutable std::mutex mutex;
-    std::condition_variable ready;
     std::deque<std::string> incoming, outgoing;
     std::atomic<bool> running{true}, connected{false};
     std::string message;
     Subscription sub;
+    const std::shared_ptr<Playout> playout = std::make_shared<Playout>();
+    std::atomic<unsigned> recovered{0}, lost{0};
+
+    // Worker only. Packets wait here while an earlier one is missing.
+    std::map<uint64_t,std::string> held;
+    uint64_t expected = 0;
+    int last_frames = 240;
+    Clock::time_point gap{}, ask{};
+    // Worker only. Recent packets, in case the other end misses one.
+    struct Sent { uint64_t counter = 0; std::string wire; Clock::time_point at{}; int times = 0; };
+    std::vector<Sent> recent = std::vector<Sent>(256);
     std::thread worker;
 
     std::string mode() const { return encrypted ? "  Encrypted" : "  Plain"; }
@@ -390,6 +418,10 @@ class AudioEndpoint {
             std::lock_guard lock(mutex);
             session = std::move(fresh);
             decoder = Codec(name); // The other end may have restarted its sequence.
+            held.clear();
+            expected = 0;
+            gap = {};
+            for (auto& item : recent) item = {};
             incoming.clear();
             outgoing.clear();
             return true;
@@ -428,13 +460,13 @@ class AudioEndpoint {
         return false;
     }
 
-    void run(Socket* bridge, int inputPort, Clock::duration window) {
+    void run(Socket* bridge, Clock::duration window) {
         if (session) pair();
         else if (!reopen(window)) {
             if (running) throw std::runtime_error("Device offline");
         }
         while (running) {
-            exchange(bridge,inputPort);
+            exchange(bridge);
             if (!running) return;
             connected = false;
             status("Reconnecting" + mode());
@@ -442,12 +474,73 @@ class AudioEndpoint {
         }
     }
 
+    void deliver(const std::string& raw) {
+        if (duplex) {
+            std::lock_guard lock(mutex);
+            if (incoming.size()>=256) incoming.pop_front();
+            incoming.push_back(raw);
+            return;
+        }
+        Packet packet{};
+        std::memcpy(packet.data(),raw.data(),raw.size());
+        const int frames = decoder.decode(packet,int(raw.size()));
+        if (!frames) return;
+        last_frames = frames;
+        std::int16_t pcm[max_frames*2];
+        std::memcpy(pcm,packet.data()+header,frames*frame_bytes);
+        playout->push(pcm,frames);
+    }
+    // Pass packets on in order. An uninterrupted stream is never held back.
+    void arrive(uint64_t counter, std::string raw) {
+        if (!expected) expected = counter;
+        if (counter < expected) { if (!duplex) playout->late(); return; }
+        if (!held.empty() && counter < held.rbegin()->first) ++recovered;
+        held.emplace(counter,std::move(raw));
+        advance();
+    }
+    void advance() {
+        while (!held.empty() && held.begin()->first == expected) {
+            deliver(held.begin()->second);
+            held.erase(held.begin());
+            ++expected;
+            gap = {};
+        }
+        if (!held.empty() && gap == Clock::time_point{}) gap = ask = Clock::now();
+    }
+    // Ask for missing packets while there is still time to play them.
+    void chase(Clock::time_point now) {
+        while (!held.empty() && (now-gap > (duplex ? 25ms : 100ms) || held.size() >= 128 ||
+                                 (!duplex && playout->starving(now)))) {
+            const auto missing = held.begin()->first-expected;
+            lost += unsigned(missing);
+            if (!duplex) playout->conceal(int(std::min<uint64_t>(missing,8))*last_frames);
+            expected = held.begin()->first;
+            advance();
+        }
+        if (held.empty() || now < ask) return;
+        uint64_t mask = 0;
+        for (int i=1; i<=64 && expected+i < held.rbegin()->first; ++i)
+            if (!held.count(expected+i)) mask |= uint64_t(1) << (i-1);
+        socket.send(sub.source,session->missing(expected,mask));
+        ask = now+7ms;
+    }
+    void resend(uint64_t first, uint64_t mask) {
+        const auto now = Clock::now();
+        for (int i=0; i<=64; ++i) {
+            if (i && !(mask >> (i-1) & 1)) continue;
+            auto& item = recent[(first+i)%recent.size()];
+            if (item.counter != first+i || item.times >= 8 || now-item.at < 4ms) continue;
+            socket.send(sub.source,item.wire);
+            item.at = now;
+            ++item.times;
+        }
+    }
+
     // Returns when the link is lost. Ends the endpoint when the other end quits.
-    void exchange(Socket* bridge, int inputPort) {
+    void exchange(Socket* bridge) {
         status("Pairing");
         auto tick = Clock::now();
         auto lastSeen = tick;
-        auto local = address(INADDR_LOOPBACK,inputPort);
         Packet packet{};
         std::string data;
         Address from{};
@@ -457,7 +550,7 @@ class AudioEndpoint {
                 socket.send(sub.source,session->heartbeat(self));
                 tick = Clock::now() + (connected ? 1s : 200ms);
             }
-            for (int i=0; i<16 && socket.read(from,data); ++i) {
+            for (int i=0; i<128 && socket.read(from,data); ++i) {
                 if (!same(from,sub.source)) continue;
                 if (session->host && data == session->join) { socket.send(from,session->ack); continue; }
                 if (session->live(data,true)) throw std::runtime_error("Stopped by the other device");
@@ -475,25 +568,19 @@ class AudioEndpoint {
                     continue;
                 }
                 if (!connected) continue;
-                int n = session->unwrap(data,packet);
-                if (!n) continue;
-                if (duplex) {
-                    std::lock_guard lock(mutex);
-                    if (incoming.size()>=64) incoming.pop_front();
-                    incoming.emplace_back(reinterpret_cast<const char*>(packet.data()),n);
+                uint64_t first = 0, mask = 0;
+                if (session->asked(data,first,mask)) {
+                    lastSeen = Clock::now();
+                    resend(first,mask);
                     continue;
                 }
-                if (!decoder.decode(packet,n)) continue;
-                std::string raw(reinterpret_cast<char*>(packet.data()),n);
-                if (bridge) bridge->send(local,raw);
-                else {
-                    std::lock_guard lock(mutex);
-                    if (incoming.size() >= 10) incoming.pop_front();
-                    incoming.push_back(std::move(raw));
-                    ready.notify_one();
-                }
+                int n = session->unwrap(data,packet);
+                if (!n) continue;
+                lastSeen = Clock::now();
+                arrive(session->arrived,std::string(reinterpret_cast<const char*>(packet.data()),n));
             }
-            for (int i=0; connected && i<16; ++i) {
+            chase(Clock::now());
+            for (int i=0; connected && i<128; ++i) {
                 if (bridge) {
                     if (!bridge->read(from,data)) break;
                     if (from.sin_addr.s_addr != htonl(INADDR_LOOPBACK)) continue;
@@ -504,34 +591,39 @@ class AudioEndpoint {
                     outgoing.pop_front();
                 }
                 auto wire = session->wrap(data.data(),int(data.size()));
-                if (!wire.empty()) socket.send(sub.source,wire);
+                if (wire.empty()) continue;
+                socket.send(sub.source,wire);
+                recent[session->sent%recent.size()] = {session->sent,std::move(wire),Clock::now(),0};
             }
-            std::this_thread::sleep_for(2ms);
+            socket.wait(2, connected ? bridge : nullptr);
         }
         for (int i=0; i<3; ++i) socket.send(sub.source,session->heartbeat(self,true));
     }
-    std::thread start(Socket* bridge, int inputPort, Clock::duration window) {
-        return std::thread([this,bridge,inputPort,window] {
-            try { run(bridge,inputPort,window); }
+    std::thread start(Socket* bridge, Clock::duration window) {
+        return std::thread([this,bridge,window] {
+#ifdef __ANDROID__
+            setpriority(PRIO_PROCESS,0,-16); // The level Android gives audio threads.
+#endif
+            try { run(bridge,window); }
             catch (const std::exception& e) { status(e.what()); connected = false; running = false; }
         });
     }
 
 public:
     AudioEndpoint(const std::string& nameOrOffer, const std::string& code, bool peer = false,
-             Socket* bridge = nullptr, int inputPort = 0, bool encrypt = false, Device device = {})
+             Socket* bridge = nullptr, bool encrypt = false, Device device = {})
         : session(std::make_unique<Pairing>(nameOrOffer,code,peer,encrypt)),
           name(session->offer.substr(0,session->offer.find('@'))), duplex(session->duplex),
           encrypted(session->encrypted), host(session->host), self(std::move(device)),
           saved_link{name,{},host,host && !duplex,duplex,encrypted,{}}, encoder(name), decoder(encoder),
           message(host ? invitation() : "Finding broadcast"),
-          worker(start(bridge,inputPort,120s)) {}
+          worker(start(bridge,120s)) {}
     // Reopen a saved link. Gives up if the other end stays away for the window.
-    AudioEndpoint(const Saved& link, Device device, Socket* bridge = nullptr, int inputPort = 0,
+    AudioEndpoint(const Saved& link, Device device, Socket* bridge = nullptr,
              Clock::duration window = 120s)
         : name(link.name), duplex(link.peer), encrypted(link.encrypted), host(link.host), self(std::move(device)),
           saved_link(link), encoder(name), decoder(encoder), message("Calling" + mode()),
-          worker(start(bridge,inputPort,window)) {}
+          worker(start(bridge,window)) {}
     ~AudioEndpoint() { running = false; worker.join(); }
     std::string state() { std::lock_guard lock(mutex); return message; }
     bool alive() const { return running; }
@@ -547,7 +639,7 @@ public:
     bool send_peer(std::string packet) {
         if (!duplex || !running || !connected || packet.size()<header || packet.size()>=Packet{}.size()) return false;
         std::lock_guard lock(mutex);
-        if (outgoing.size()>=64) outgoing.pop_front();
+        if (outgoing.size()>=256) outgoing.pop_front();
         outgoing.push_back(std::move(packet));
         return true;
     }
@@ -571,24 +663,22 @@ public:
             int n = std::min(frames,240);
             int bytes = encoder.encode(packet,data,n);
             std::lock_guard lock(mutex);
-            if (outgoing.size() >= 10) outgoing.pop_front();
+            if (outgoing.size() >= 40) outgoing.pop_front();
             outgoing.emplace_back(reinterpret_cast<char*>(packet.data()),bytes);
             frames -= n;
             if (data) data += n*frame_bytes;
         }
         return true;
     }
-    int read(void* pcm) {
-        if (duplex) return 0;
-        std::unique_lock lock(mutex);
-        ready.wait_for(lock,100ms,[this]{return !incoming.empty();});
-        if (incoming.empty()) return 0;
-        auto& packet = incoming.front();
-        int bytes = int(packet.size())-header;
-        std::memcpy(pcm,packet.data()+header,bytes);
-        incoming.pop_front();
-        return bytes/frame_bytes;
+    // Always fills the block and never waits. The audio device sets the pace.
+    int read(void* pcm, int frames = 240) {
+        if (duplex || !running) return 0;
+        playout->pull(static_cast<std::int16_t*>(pcm),frames);
+        return frames;
     }
+    std::shared_ptr<Playout> playback() const { return playout; }
+    unsigned packets_lost() const { return lost; }
+    unsigned packets_recovered() const { return recovered; }
 };
 using Endpoint = AudioEndpoint<Socket>;
 } // namespace shatter::link
