@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Shatter · Console</title>
+<link rel="stylesheet" href="/style.css">
+<script src="/app.js" defer></script>
+<header><strong><span>▂▆▃▇▅</span> Shatter</strong><small id="state">MANAGEMENT</small><button hidden id="logout">Sign out</button></header>
+<main>
+<form id="login">
+<small>CONSOLE ACCESS</small><h1>Sign in</h1>
+<label>Username<input name="username" required autocomplete="username"></label>
+<label>Password<input name="password" type="password" required autocomplete="current-password"></label>
+<button class="primary">Open console</button>
+</form>
+<section hidden id="console">
+<nav><button>Mixer</button><button>Routing</button><button>Links</button><button>System</button></nav>
+<div id="tools"></div>
+<div id="rows"></div>
+</section>
+<p role="status" id="notice"></p>
+</main>
+</html>

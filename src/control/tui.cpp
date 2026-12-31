@@ -71,6 +71,93 @@ struct View {
     bool ready = false;
     bool help = false;
     int help_top = 0;
+    enum Web { closed, menu, user, password, confirm, issued, rotate, disable };
+    Web web = closed;
+    std::vector<std::string> web_details;
+    std::string web_status, web_mode, login, secret, entry, token;
+
+    void web_key(const TuiRequest& request, int key)
+    {
+        notice.clear();
+        if (web == issued && (key == 'c' || key == 'C')) {
+            // OSC 52 keeps the key out of process arguments and shell history.
+            constexpr std::string_view alphabet =
+                "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            std::string encoded;
+            unsigned bits = 0;
+            int count = 0;
+            for (unsigned char c : token) {
+                bits = (bits << 8) | c;
+                count += 8;
+                while (count >= 6) {
+                    count -= 6;
+                    encoded += alphabet[(bits >> count) & 63];
+                }
+            }
+            if (count) encoded += alphabet[(bits << (6-count)) & 63];
+            while (encoded.size()%4) encoded += '=';
+            std::cout << "\033]52;c;" << encoded << "\a" << std::flush;
+            notice = "Copy requested. Check terminal clipboard support.";
+            return;
+        }
+        if (key == 27 || web == issued) {
+            web = closed;
+            entry.clear();
+            login.clear();
+            secret.clear();
+            token.clear();
+            return;
+        }
+        if (web == menu) {
+            if (key == 'l' || key == 'L' || key == 'n' || key == 'N') {
+                web_mode = key == 'l' || key == 'L' ? "local" : "lan";
+                web = user;
+            } else if (key == 'd' || key == 'D') web = disable;
+            else if ((key == 'k' || key == 'K') && (web_status == "LAN" || web_status == "Local")) web = rotate;
+            return;
+        }
+        if (web == rotate || web == disable) {
+            if (key != 'y' && key != 'Y') return;
+        } else if (key == 127 || key == 8) {
+            if (!entry.empty()) entry.pop_back();
+            return;
+        } else if (key != '\r' && key != '\n') {
+            if (key >= (web == user ? 33 : 32) && key <= 126 && entry.size() < (web == user ? 48u : 128u))
+                entry.push_back(static_cast<char>(key));
+            return;
+        } else if (web == user) {
+            if (entry.empty()) { notice = "Choose a username"; return; }
+            login = entry;
+            entry.clear();
+            web = password;
+            return;
+        } else if (web == password) {
+            if (entry.size() < 12) { notice = "Use at least 12 characters"; return; }
+            secret = entry;
+            entry.clear();
+            web = confirm;
+            return;
+        } else if (entry != secret) {
+            entry.clear();
+            notice = "Passwords differ. Try again";
+            return;
+        }
+        auto reply = request(web == disable ? "WEB off" : web == rotate ? "WEB rotate" :
+                             "WEB " + web_mode + " " + login + " " + secret);
+        entry.clear();
+        secret.clear();
+        login.clear();
+        std::istringstream parsed(reply);
+        std::string tag;
+        web = menu;
+        web_details.clear();
+        if (!(parsed >> tag >> web_status) || tag != "OK") {
+            notice = reply.empty() ? "Engine unavailable" : clean(reply);
+            web_status = clean(request("WEB status"));
+        } else if (parsed >> token) web = issued;
+        else notice = "Portal stopped and credentials revoked";
+    }
+
     BluetoothMode mode = BluetoothMode::unavailable;
     BluetoothMode choice = BluetoothMode::quality;
 
@@ -637,7 +724,28 @@ void draw(View& v, int width, int height)
             top = std::clamp(top, selected_line - rows + 1, first);
         }
         top = std::clamp(top, 0, std::max(0, count - rows));
-        if (settings) {
+        if (settings && v.web != View::closed) {
+            std::vector<std::string> body;
+            if (v.web == View::menu) {
+                body = {"Web access   /   " + v.web_status, "L Local   N LAN (all IPv4)",
+                        "K Rotate key   D Revoke",
+                        "L or N replaces both credentials."};
+                for (const auto& detail : v.web_details)
+                    for (size_t i=0; i<detail.size(); i+=width) body.push_back(detail.substr(i,width));
+            } else if (v.web == View::issued) {
+                body = {"Copy API key now. Shown once."};
+                for (size_t i=0; i<v.token.size(); i+=width) body.push_back(v.token.substr(i,width));
+                body.push_back("https://localhost:8743   /   " + v.web_status);
+            } else if (v.web == View::disable || v.web == View::rotate) {
+                body = {v.web == View::rotate ? "Replace key and sign out?" : "Disable and revoke access?", "Y  Confirm"};
+            } else {
+                body = {"Portal setup   /   " + v.web_mode,
+                        v.web == View::user ? "Username" : v.web == View::password ? "Password (12+ characters)" : "Repeat password",
+                        (v.web == View::user ? v.entry : std::string(v.entry.size(), '*')) + "_"};
+            }
+            for (int y=3; y<=height-2; ++y)
+                line(y, y-3 < static_cast<int>(body.size()) ? fit_column(body[y-3],width) : "");
+        } else if (settings) {
             line(3, std::string(cyan) + "Bluetooth playback");
             const bool available = v.mode != BluetoothMode::unavailable;
             const auto option = [&](BluetoothMode mode, const char* label) {
@@ -648,7 +756,7 @@ void draw(View& v, int width, int height)
             line(4, available ? option(BluetoothMode::quality, "High quality") : "Preference unavailable");
             line(5, available ? option(BluetoothMode::latency, "Low latency") : "Check WirePlumber and wpctl");
             for (int y = 6; y <= height - 2; ++y) {
-                const auto text = y == 7 ? "Applies to all Bluetooth devices in this desktop session." :
+                const auto text = y == 6 ? "A  Web portal and API access" : y == 7 ? "Applies to all Bluetooth devices in this desktop session." :
                     y == 8 ? "Low latency may trade sound quality for shorter playback delay." :
                     y == 9 ? "Actual delay depends on the headset and supported codecs." : "";
                 line(y, fit_column(text, width));
@@ -701,10 +809,13 @@ void draw(View& v, int width, int height)
         std::string info = v.notice;
         std::string keys = width >= 64 ? "Tab views  Enter routes  +/- gain  M mute  N new  ? help  Q quit"
                                        : "Enter routes  Tab  ? help  Q";
-        if (settings) {
+        if (settings && v.web != View::closed) {
+            keys = v.web == View::issued ? "C copy   Esc hide" : "Esc cancel   Enter continue";
+            if (info.empty() && v.web == View::menu) info = "HTTPS on port 8743. Use a trusted network.";
+        } else if (settings) {
             if (info.empty()) info = v.mode == BluetoothMode::unavailable ? "R to retry" :
                 "[x] Current preference";
-            keys = width >= 52 ? "Up/Down select   Enter save   R refresh   Tab views" : "Arrows  Enter save  R  Tab";
+            keys = width >= 52 ? "A web access   Arrows select   Enter save   R refresh" : "A web  Arrows  Enter save";
         } else if (v.help) {
             info = "Press ? or Esc to return";
             keys = "Up/Down scroll   Q quit";
@@ -828,10 +939,14 @@ int run_tui(const TuiRequest& request, const std::function<void()>& start)
         }
         if (dirty) draw(view, width, height);
         dirty = false;
-        const int key = terminal.read_key(50, view.prompt != Prompt::none);
+        const int key = terminal.read_key(50, view.prompt != Prompt::none || view.web != View::closed);
         if (!key) continue;
         if (key == 3) return 0;
         dirty = true;
+        if (view.web != View::closed) {
+            if ((width >= 30 && height >= 8) || key == 27) view.web_key(request,key);
+            continue;
+        }
         if (view.prompt != Prompt::none) {
             if ((width < 30 || height < 8) && key != 27) continue;
             view.edit(request, key);
@@ -852,7 +967,15 @@ int run_tui(const TuiRequest& request, const std::function<void()>& start)
         view.open_channel.clear();
 #ifndef _WIN32
         if (view.tab == settings_tab && !view.help && !navigate && key != 27) {
-            view.settings_key(key);
+            if (key == 'a' || key == 'A') {
+                view.web = View::menu;
+                view.web_details.clear();
+                std::istringstream state(request("WEB info"));
+                if (!std::getline(state,view.web_status)) view.web_status = "Unavailable";
+                view.web_status = clean(view.web_status);
+                for (std::string detail; std::getline(state,detail);)
+                    view.web_details.push_back(clean(detail));
+            } else view.settings_key(key);
             continue;
         }
 #endif

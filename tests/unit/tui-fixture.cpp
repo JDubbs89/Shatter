@@ -14,6 +14,8 @@ int main()
     int sends = 0, frame = 0, send_db = 0, polls = 0, remote_db = 0;
     const auto request = [&](std::string_view command) -> std::string {
         if (!started) return {};
+        if (command == "WEB info") return "Off\n";
+        if (command == "WEB local operator long password") return "OK Local test-token\n";
         if (command == "LINK channels Studio") {
             if (!peer) return "ERR Unknown console peer\n";
             if (++polls < 3) return "WAIT Code 01234567  ID aaaaaa  Encrypted\n";

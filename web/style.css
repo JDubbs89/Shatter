@@ -1,0 +1,24 @@
+:root{color-scheme:dark;--base:#0d121b;--panel:#18212f;--line:#344154;--muted:#acbdd1;--mint:#60e4dc;--amber:#ffbd69}
+*{box-sizing:border-box}
+body{margin:0;background:var(--base);color:#f1f5ff;font:16px/1.5 system-ui,sans-serif}
+header,nav,.row,#tools{display:flex;align-items:center;flex-wrap:wrap;gap:10px}
+header{padding:18px 5%;border-bottom:1px solid var(--line)}
+header strong{font-size:22px;margin-right:auto}span{color:var(--mint);margin-right:10px}
+small{font:600 12px monospace;letter-spacing:.09em;text-transform:uppercase;color:var(--muted)}
+main{width:min(94%,1080px);margin:24px auto 100px}
+form,article{background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:18px}
+form{max-width:400px;margin:10vh auto 0;padding:32px}
+h1{margin:4px 0 24px}label{display:block;color:var(--muted)}
+input,button,select{font:inherit;max-width:100%;min-height:44px;border-radius:9px;border:1px solid var(--line);background:var(--base);padding:8px 13px;color:inherit}
+form input,form button{width:100%;margin:6px 0 18px}
+button{cursor:pointer;font-weight:600}button:hover,button:focus-visible{border-color:var(--mint)}
+button.primary,button.active{background:var(--mint);color:#10212b}
+button.warn{color:var(--amber);border-color:var(--amber)}
+nav{gap:4px;overflow:auto;flex-wrap:nowrap}nav button{border-color:transparent}
+#tools{margin:20px 0}#rows{display:grid;gap:12px}
+.row+.row{margin-top:12px;border-top:1px solid var(--line);padding-top:12px}
+b,pre{overflow-wrap:anywhere}b{flex:1;min-width:130px}pre{white-space:pre-wrap}
+meter{width:min(100%,230px);height:16px;accent-color:var(--mint)}
+output{font:14px monospace;min-width:70px;text-align:center}
+#notice:not(:empty){position:fixed;bottom:10px;left:50%;transform:translateX(-50%);width:max-content;max-width:94%;background:#23364a;border-radius:12px;padding:14px 18px;box-shadow:0 6px 20px #0008;overflow-wrap:anywhere}
+@media(max-width:650px){.row b{flex-basis:100%}meter{width:100%}nav button{padding:8px}article{padding:12px}header small{font-size:10px}}

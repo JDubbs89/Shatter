@@ -17,6 +17,7 @@
 #include <string_view>
 #include <thread>
 #if !defined(_WIN32)
+#include "control/platform/linux/web.hpp"
 #include <fcntl.h>
 #include <unistd.h>
 #endif
@@ -67,6 +68,9 @@ int run_service()
     const bool startup_show_loaded = audio_engine.load_default_config(startup_show, default_config_error);
     std::string current_show = startup_show_loaded ? startup_show : "none";
 
+#ifndef _WIN32
+    WebServer web;
+#endif
     BackendWatcher watcher(server);
     bool restarting = false;
     bool running = true;
@@ -106,6 +110,10 @@ int run_service()
                     if (!startup_show_loaded && !default_config_error.empty())
                         reply += "Startup show error: " + default_config_error + "\n";
                 }
+#ifndef _WIN32
+            } else if (input.starts_with("WEB ") && !input.starts_with("WEB resume")) {
+                reply = web.configure(command.substr(4));
+#endif
             } else if (input.starts_with("LINK ")) {
                 mixer::DeviceLink link;
                 std::string result;

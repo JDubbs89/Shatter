@@ -118,3 +118,9 @@ Java_org_shatter_link_LinkService_closeDirectory(JNIEnv*, jclass, jlong ptr)
 {
     delete reinterpret_cast<shatter::link::Directory*>(ptr);
 }
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_org_shatter_link_LinkService_offer(JNIEnv* env, jclass, jlong ptr)
+{
+    return env->NewStringUTF(reinterpret_cast<Endpoint*>(ptr)->id().c_str());
+}

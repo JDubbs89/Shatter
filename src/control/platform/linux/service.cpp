@@ -181,7 +181,7 @@ std::string request_control(std::string_view command)
     const int fd = connect_to_engine(control_socket_path());
     if (fd < 0) return {};
 
-    const timeval timeout{1, 0};
+    const timeval timeout{command.starts_with("WEB ") ? 6 : 1, 0};
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
     const std::string message = std::string(command) + "\n";

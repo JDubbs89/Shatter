@@ -8,6 +8,12 @@ Shatter restarts its daemon automatically after a stable audio-server change, in
 
 This repository is an early prototype. Shatter groups PipeWire playback streams into per-application channels and provides per-stream and per-channel gain and mute controls. App channels can be sent to named output channels, including the built-in `speakers` output, which follows the default playback sink. You can create additional outputs, route them to multiple playback sinks, and control each output's gain and mute independently. Every available PipeWire capture source automatically gets its own input channel with independent gain, mute, meter, and sends.
 
+## Web portal and API
+
+On Linux, open **6 Settings → A** to enable HTTPS on port 8743. Choose local access or LAN for Android. Set your portal username and password, then copy the one-time API key for the companion or an HTTP integration. Web access starts disabled and requires Python 3.11+, aiohttp and the OpenSSL command line.
+
+See [web management and API reference](docs/web-api.md) for certificate verification, quick links and endpoint examples.
+
 ## Architecture and domain
 
 - [`CONTEXT.md`](CONTEXT.md) defines the domain vocabulary.

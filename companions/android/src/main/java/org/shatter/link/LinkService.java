@@ -62,6 +62,8 @@ public final class LinkService extends Service {
         }
         return mac.doFinal(bytes);
     }
+    static volatile String invitation = "";
+    private static native String offer(long socket);
     private static native String state(long socket);
     private static native long open(String name, String code, boolean encrypted, String saved,
                                     String self, String device) throws IOException;
@@ -140,6 +142,7 @@ public final class LinkService extends Service {
         try {
             socket = open(name, code == null ? "" : code, encrypt, saved == null ? "" : saved,
                 SavedLinks.self(this), SavedLinks.deviceName(this));
+            if (send) invitation = offer(socket);
             while (running) {
                 String message = state(socket);
                 if (send) sharing = message;
@@ -226,7 +229,7 @@ public final class LinkService extends Service {
     }
     @Override public void onDestroy() {
         running = active = false;
-        sharing = listening = muteNote = "";
+        invitation = sharing = listening = muteNote = "";
         if (projection != null) projection.stop();
         for (var lock : radio) if (lock.isHeld()) lock.release();
         radio.clear();
